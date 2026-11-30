@@ -267,7 +267,7 @@ or watcher process of the session left (`services-restored.log`). Every ratio
 below belongs to identical code, so any difference from 1 is the host's bias
 and spread, not a handler.
 
-### Results
+### Results of the null series
 
 BFS / PFS3 of each name (median of eight starts), the median of the eight
 paired ratios `reference-b` over `reference-a` in the same round with their
@@ -395,7 +395,7 @@ Fabian ordered a repeat of the main series after the null series. The text and
 the numbers above, the null series' addendum and the plan's decision rule are
 unchanged.
 
-### Series
+### Series of the repeat
 
 The
 [scope](evidence/bfs-exall-result-cache-bound-2026-10-22/repeat-2026-10-23/PILOT_SCOPE.md)
@@ -417,7 +417,7 @@ first marker unit watched the wrong process, wrote a false `SERIES_DONE` within
 seconds of the start and was replaced, with the false file deleted. The series
 was not touched.
 
-### Results
+### Results of the repeat
 
 BFS / PFS3 of each handler (median of eight starts), the median of the eight
 paired ratios `bound` over `reference` of the repeat with its range, and the
@@ -542,7 +542,7 @@ intervals of the geometric mean are 1.018–1.059 for the repeat, 1.006–1.046
 pooled and 0.972–1.032 for the null series. With eight or sixteen rounds the
 bootstrap is rough.
 
-### Reading
+### Reading of the repeat
 
 By the decision rule as written the repeat meets the gain, memory and validity
 criteria and misses the first-listing and no-regression criteria, and so do the

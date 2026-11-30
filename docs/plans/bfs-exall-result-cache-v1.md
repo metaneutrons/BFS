@@ -224,7 +224,7 @@ release build.
   latest complete pass of either kind (a cache that ExNext also used). The first
   decides.
 
-### Decision rule
+### Decision rule of the hit-rate measurement
 
 The thresholds were proposed by this plan (commit `db1a0d4`). Fabian accepted
 them on 23 October 2026 without change. They are fixed from now on and are not
