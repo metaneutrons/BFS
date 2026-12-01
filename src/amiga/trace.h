@@ -94,10 +94,17 @@ _Static_assert(sizeof(bfs_trace_header_t) == BFS_TRACE_HEADER_BYTES,
 
 /* The ring. storage is supplied by the caller (the handler allocates it). */
 typedef struct {
+    /* Every member is read and written by the ring functions in trace.c; the header alone
+     * shows no access. */
+    // cppcheck-suppress unusedStructMember
     bfs_trace_record_t *storage;
+    // cppcheck-suppress unusedStructMember
     uint32_t capacity;
+    // cppcheck-suppress unusedStructMember
     uint32_t next_seq;  /* sequence number of the next record */
+    // cppcheck-suppress unusedStructMember
     uint32_t read_seq;  /* sequence number of the next record to hand out */
+    // cppcheck-suppress unusedStructMember
     uint32_t lost;
 } bfs_trace_ring_t;
 

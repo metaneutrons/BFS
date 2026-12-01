@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: MPL-2.0
 """tools/fetch-amiga-assets.sh against a local stand-in for the bucket.
 
-The values used here are made up and go to localhost only. The tests check what
-the script does with them: the request it signs, the hash it insists on, and that
-no value appears in anything it prints.
+The values used here are made up and go to localhost only. The secret is drawn
+at random for every run, so that the test of "no value appears in the output"
+cannot pass by accident and the file holds no secret-like literal. The tests check
+what the script does with them: the request it signs, the hash it insists on, and
+that no value appears in anything it prints.
 """
 import hashlib
 import http.server
 import os
 from pathlib import Path
+import secrets
 import subprocess  # nosec B404 - the repository's own script, no shell
 import tempfile
 import threading
@@ -17,7 +20,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools/fetch-amiga-assets.sh"
 KEY_ID = "TESTKEYIDVALUE"
-SECRET = "test-secret-value-never-printed"
+SECRET = secrets.token_urlsafe(24)
 CONTENT = b"not a ROM, only bytes for the test\n" * 40
 SHA = hashlib.sha256(CONTENT).hexdigest()
 OBJECT_KEY = f"kickstart/test-{SHA}.rom"

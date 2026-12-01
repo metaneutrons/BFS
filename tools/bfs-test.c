@@ -2533,6 +2533,8 @@ static void test_linux_image_reap(void)
 static ULONG trace_chunk[(BFS_TRACE_HEADER_BYTES + TRACE_CHUNK_RECORDS * BFS_TRACE_RECORD_BYTES) /
                          sizeof(ULONG)];
 static ULONG trace_exall_buffer[TRACE_EXALL_BYTES / sizeof(ULONG)] EXALL_BUFFER;
+/* The parsed match pattern: the control object keeps its address for the whole pass. */
+static char trace_pattern_buffer[48];
 static const char *trace_failure;
 
 static void trace_note(const char *what)
@@ -2594,7 +2596,6 @@ static BPTR trace_lock(const char *rel)
 static ULONG trace_exall(BPTR lock, ULONG buffer_bytes, const char *pattern, ULONG calls_before_end,
                          BOOL end, BOOL *complete)
 {
-    char parsed[48];
     ULONG entries = 0, calls = 0;
     struct ExAllControl *control = AllocDosObject(DOS_EXALLCONTROL, NULL);
     BOOL more = TRUE;
@@ -2605,12 +2606,13 @@ static ULONG trace_exall(BPTR lock, ULONG buffer_bytes, const char *pattern, ULO
     }
     control->eac_LastKey = 0;
     if (pattern) {
-        if (ParsePatternNoCase((STRPTR)pattern, (STRPTR)parsed, sizeof(parsed)) < 0) {
+        if (ParsePatternNoCase((STRPTR)pattern, (STRPTR)trace_pattern_buffer,
+                               sizeof(trace_pattern_buffer)) < 0) {
             trace_note("pattern");
             FreeDosObject(DOS_EXALLCONTROL, control);
             return 0;
         }
-        control->eac_MatchString = (STRPTR)parsed;
+        control->eac_MatchString = (STRPTR)trace_pattern_buffer;
     }
     while (more) {
         more = ExAll(lock, (struct ExAllData *)trace_exall_buffer, (LONG)buffer_bytes, ED_COMMENT,

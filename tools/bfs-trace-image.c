@@ -35,11 +35,25 @@ typedef struct {
     bfs_err_t error;
 } builder_t;
 
+/* The names and contents of this tool are string literals and snprintf results, all of them
+ * terminated and far below BFS_NAME_MAX. The scan is bounded all the same: a text that is not
+ * terminated within the limit stops the build instead of being read past its end. */
+static size_t text_length(builder_t *b, const char *text)
+{
+    size_t length = strnlen(text, BFS_NAME_MAX + 1u);
+    if (length > BFS_NAME_MAX) {
+        b->error = BFS_ERR_NAME_TOO_LONG;
+        return 0;
+    }
+    return length;
+}
+
 static void make_directory(builder_t *b, uint32_t parent, const char *name, uint32_t *ino)
 {
     uint32_t scratch;
+    size_t length = text_length(b, name);
     if (b->error != BFS_OK) return;
-    b->error = bfs_fs_mkdir(&b->fs, parent, name, (uint8_t)strlen(name), ino ? ino : &scratch);
+    b->error = bfs_fs_mkdir(&b->fs, parent, name, (uint8_t)length, ino ? ino : &scratch);
 }
 
 /* A file with the given contents, or an empty one. */
@@ -47,12 +61,14 @@ static void make_file(builder_t *b, uint32_t parent, const char *name, const cha
 {
     uint32_t ino;
     bfs_file_t file;
+    size_t name_length = text_length(b, name);
     if (b->error != BFS_OK) return;
-    b->error = bfs_fs_create_file(&b->fs, parent, name, (uint8_t)strlen(name), &ino);
+    b->error = bfs_fs_create_file(&b->fs, parent, name, (uint8_t)name_length, &ino);
     if (b->error != BFS_OK || !contents) return;
     b->error = bfs_file_open(&file, &b->fs, ino);
     if (b->error != BFS_OK) return;
-    size_t length = strlen(contents);
+    size_t length = text_length(b, contents);
+    if (b->error != BFS_OK) return;
     if (bfs_file_write(&file, contents, (uint32_t)length) != (int32_t)length) b->error = BFS_ERR_IO;
 }
 

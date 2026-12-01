@@ -55,7 +55,8 @@ uint32_t bfs_trace_ring_drain(bfs_trace_ring_t *ring, void *buffer, uint32_t byt
     header.next_seq = ring->next_seq;
     header.lost = ring->lost;
     header.pending = unread - count;
-    memcpy(buffer, &header, sizeof(header));
+    /* bytes >= sizeof(header) is checked on entry; the header is copied whole. */
+    memcpy(buffer, &header, sizeof(header)); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
     bfs_trace_record_t *out = (bfs_trace_record_t *)((char *)buffer + sizeof(header));
     for (uint32_t i = 0; i < count; i++)
         out[i] = ring->storage[(ring->read_seq + i) % ring->capacity];

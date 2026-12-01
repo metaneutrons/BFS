@@ -53,18 +53,25 @@ static void number_text(ULONG value, char *out)
     out[i] = 0;
 }
 
+/* path = OUTPUT plus a suffix: OUTPUT.status, OUTPUT.stop, OUTPUT.done. output_path holds at
+ * most 150 characters (checked when the arguments are read) and path has room for 220. */
+static void suffixed_path(char *path, const char *suffix)
+{
+    int n = 0, i;
+    for (i = 0; output_path[i] && n < 200; i++) path[n++] = output_path[i];
+    for (i = 0; suffix[i]; i++) path[n++] = suffix[i];
+    path[n] = 0;
+}
+
 /* Append a line to OUTPUT.status; the file is closed again so the host can read it at any time. */
 static void say(const char *what, ULONG a, ULONG b, BOOL with_numbers)
 {
     char path[220], line[160], num[12];
     int n = 0, i;
-    for (i = 0; output_path[i] && n < 200; i++) path[n++] = output_path[i];
-    for (i = 0; ".status"[i]; i++) path[n++] = ".status"[i];
-    path[n] = 0;
+    suffixed_path(path, ".status");
     BPTR file = Open(path, MODE_READWRITE);
     if (!file) return;
     Seek(file, 0, OFFSET_END);
-    n = 0;
     for (i = 0; what[i] && n < 100; i++) line[n++] = what[i];
     if (with_numbers) {
         line[n++] = ' ';
@@ -82,10 +89,7 @@ static void say(const char *what, ULONG a, ULONG b, BOOL with_numbers)
 static BOOL exists(const char *suffix)
 {
     char path[220];
-    int n = 0, i;
-    for (i = 0; output_path[i] && n < 200; i++) path[n++] = output_path[i];
-    for (i = 0; suffix[i]; i++) path[n++] = suffix[i];
-    path[n] = 0;
+    suffixed_path(path, suffix);
     BPTR lock = Lock(path, SHARED_LOCK);
     if (lock) UnLock(lock);
     return lock != 0;
@@ -110,19 +114,45 @@ static BOOL workbench_task_running(void)
     return task != NULL;
 }
 
-/* Ask until nothing is pending, appending each answer that holds records. last_answer
+/* What the Workbench probes showed last time, so that the status file says it when it changes. */
+struct workbench_state {
+    BOOL screen;
+    BOOL task;
+    BOOL seen;
+};
+
+static void report_workbench(struct workbench_state *state)
+{
+    BOOL screen = workbench_screen_open();
+    BOOL task = workbench_task_running();
+    if (!state->seen || screen != state->screen)
+        say(screen ? "workbench screen open" : "workbench screen not open", 0, 0, FALSE);
+    if (!state->seen || task != state->task)
+        say(task ? "workbench program running" : "workbench program not running", 0, 0, FALSE);
+    state->screen = screen;
+    state->task = task;
+    state->seen = TRUE;
+}
+
+/* What the capture has taken from the handler so far. */
+struct capture {
+    ULONG next_seq;
+    ULONG lost;
+    ULONG carried;
+};
+
+/* Ask until nothing is pending, appending each answer that holds records. final_answer
  * ends the session: the final answer is written even if it holds none, so that the file
  * says where the handler's sequence stood. */
-static BOOL drain(struct MsgPort *port, BPTR out, BOOL final_answer, ULONG *next_seq, ULONG *lost,
-                  ULONG *carried)
+static BOOL drain(struct MsgPort *port, BPTR out, BOOL final_answer, struct capture *cap)
 {
     for (;;) {
         if (DoPkt(port, BFS_ACTION_TRACE_READ, (LONG)chunk, sizeof(chunk), 0, 0, 0) != DOSTRUE) return FALSE;
         const bfs_trace_header_t *header = (const bfs_trace_header_t *)chunk;
         LONG bytes = (LONG)(BFS_TRACE_HEADER_BYTES + header->count * BFS_TRACE_RECORD_BYTES);
-        *next_seq = header->next_seq;
-        *lost = header->lost;
-        *carried += header->count;
+        cap->next_seq = header->next_seq;
+        cap->lost = header->lost;
+        cap->carried += header->count;
         if (header->count > 0 || (final_answer && header->pending == 0)) {
             if (Write(out, chunk, bytes) != bytes) return FALSE;
         }
@@ -132,83 +162,90 @@ static BOOL drain(struct MsgPort *port, BPTR out, BOOL final_answer, ULONG *next
     return TRUE;
 }
 
-int main(void)
+/* Reads the arguments: OUTPUT goes to output_path, the interval to *seconds, and *port is the
+ * handler of VOLUME (NULL if there is none). Returns 5 for arguments that cannot be used, else 0. */
+static int read_arguments(LONG *seconds, struct MsgPort **port)
 {
     LONG args[3] = {0, 0, 0};
     struct RDArgs *rdargs = ReadArgs("VOLUME/A,OUTPUT/A,SECONDS/N", args, NULL);
+    int length, i;
     if (!rdargs) {
         static const char usage[] = "Usage: bfs-trace-capture VOLUME OUTPUT [SECONDS]\n";
         Write(Output(), (APTR)usage, (LONG)text_length(usage));
         return 5;
     }
-    const char *volume = (const char *)args[0];
-    int length = text_length((const char *)args[1]);
-    LONG seconds = args[2] ? *(LONG *)args[2] : 3;
-    if (length <= 0 || length > 150 || seconds < 1) {
+    length = text_length((const char *)args[1]);
+    *seconds = args[2] ? *(LONG *)args[2] : 3;
+    if (length <= 0 || length > 150 || *seconds < 1) {
         FreeArgs(rdargs);
         return 5;
     }
-    {
-        int i;
-        for (i = 0; i <= length; i++) output_path[i] = ((const char *)args[1])[i];
-    }
-    struct MsgPort *port = DeviceProc((STRPTR)volume);
+    for (i = 0; i <= length; i++) output_path[i] = ((const char *)args[1])[i];
+    *port = DeviceProc((STRPTR)args[0]);
     FreeArgs(rdargs);
+    return 0;
+}
+
+/* Drain every `seconds` seconds until Ctrl-C or OUTPUT.stop. FALSE if the handler stops answering. */
+static BOOL capture_loop(struct MsgPort *port, BPTR out, LONG seconds, struct capture *cap)
+{
+    struct workbench_state workbench = {FALSE, FALSE, FALSE};
+    ULONG cycles = 0;
+    for (;;) {
+        ULONG before;
+        report_workbench(&workbench);
+        before = cap->carried;
+        if (!drain(port, out, FALSE, cap)) {
+            say("the handler does not answer the trace packet: is it the BFS_TRACE build?", 0, 0, FALSE);
+            return FALSE;
+        }
+        if (cap->carried != before) say("drained records, next sequence", cap->carried - before, cap->next_seq, TRUE);
+        if (cap->lost) say("records lost before they were read", cap->lost, 0, TRUE);
+        if (++cycles % 20u == 0) say("running, records so far and next sequence", cap->carried, cap->next_seq, TRUE);
+        if ((SetSignal(0, 0) & SIGBREAKF_CTRL_C) || exists(".stop")) return TRUE;
+        Delay((ULONG)seconds * 50u);
+    }
+}
+
+/* OUTPUT.done: the handler's last sequence number and the number of records it lost. */
+static void write_done_file(const struct capture *cap)
+{
+    char path[220], line[64], num[12];
+    int n = 0, i;
+    BPTR done;
+    suffixed_path(path, ".done");
+    done = Open(path, MODE_NEWFILE);
+    if (!done) return;
+    number_text(cap->next_seq, num);
+    for (i = 0; num[i]; i++) line[n++] = num[i];
+    line[n++] = ' ';
+    number_text(cap->lost, num);
+    for (i = 0; num[i]; i++) line[n++] = num[i];
+    line[n++] = '\n';
+    Write(done, line, n);
+    Close(done);
+}
+
+int main(void)
+{
+    LONG seconds = 3;
+    struct MsgPort *port = NULL;
+    struct capture cap = {0, 0, 0};
+    BOOL ok;
+    BPTR out;
+    int status = read_arguments(&seconds, &port);
+    if (status) return status;
     IntuitionBase = (struct IntuitionBase *)OpenLibrary("intuition.library", 36);
-    BPTR out = Open(output_path, MODE_NEWFILE);
+    out = Open(output_path, MODE_NEWFILE);
     if (!port || !out) {
         say("cannot start: no handler port or no output file", 0, 0, FALSE);
         if (out) Close(out);
         return 10;
     }
     say("capture started", 0, 0, FALSE);
-
-    ULONG next_seq = 0, lost = 0, carried = 0;
-    BOOL last_wb = FALSE, last_task = FALSE, first = TRUE, ok = TRUE;
-    ULONG cycles = 0;
-    for (;;) {
-        BOOL wb = workbench_screen_open();
-        BOOL task = workbench_task_running();
-        if (first || wb != last_wb) say(wb ? "workbench screen open" : "workbench screen not open", 0, 0, FALSE);
-        if (first || task != last_task)
-            say(task ? "workbench program running" : "workbench program not running", 0, 0, FALSE);
-        last_wb = wb;
-        last_task = task;
-        first = FALSE;
-        ULONG before = carried;
-        ok = drain(port, out, FALSE, &next_seq, &lost, &carried);
-        if (!ok) {
-            say("the handler does not answer the trace packet: is it the BFS_TRACE build?", 0, 0, FALSE);
-            break;
-        }
-        if (carried != before) say("drained records, next sequence", carried - before, next_seq, TRUE);
-        if (lost) say("records lost before they were read", lost, 0, TRUE);
-        if (++cycles % 20u == 0) say("running, records so far and next sequence", carried, next_seq, TRUE);
-        if ((SetSignal(0, 0) & SIGBREAKF_CTRL_C) || exists(".stop")) break;
-        Delay((ULONG)seconds * 50u);
-    }
-    if (ok) {
-        ok = drain(port, out, TRUE, &next_seq, &lost, &carried);
-        if (ok) {
-            char path[220], line[64], num[12];
-            int n = 0, i;
-            for (i = 0; output_path[i]; i++) path[n++] = output_path[i];
-            for (i = 0; ".done"[i]; i++) path[n++] = ".done"[i];
-            path[n] = 0;
-            BPTR done = Open(path, MODE_NEWFILE);
-            if (done) {
-                n = 0;
-                number_text(next_seq, num);
-                for (i = 0; num[i]; i++) line[n++] = num[i];
-                line[n++] = ' ';
-                number_text(lost, num);
-                for (i = 0; num[i]; i++) line[n++] = num[i];
-                line[n++] = '\n';
-                Write(done, line, n);
-                Close(done);
-            }
-        }
-    }
+    ok = capture_loop(port, out, seconds, &cap);
+    if (ok) ok = drain(port, out, TRUE, &cap);
+    if (ok) write_done_file(&cap);
     Close(out);
     say(ok ? "capture stopped" : "capture failed", 0, 0, FALSE);
     if (IntuitionBase) CloseLibrary((struct Library *)IntuitionBase);

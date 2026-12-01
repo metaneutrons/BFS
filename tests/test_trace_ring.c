@@ -22,14 +22,21 @@ static void append_n(bfs_trace_ring_t *ring, uint32_t n)
     for (uint32_t i = 0; i < n; i++) bfs_trace_ring_append(ring)->event = BFS_TRACE_EV_VOLUME;
 }
 
+#define DRAIN_ROOM 16u /* records that the buffer of drain() holds; callers ask for at most so many */
+
+/* Drain into a buffer of DRAIN_ROOM records and copy header and records out. The callers' record
+ * arrays hold at least room records, and the count that is copied never exceeds room. */
 static uint32_t drain(bfs_trace_ring_t *ring, bfs_trace_header_t *header, bfs_trace_record_t *records,
                       uint32_t room)
 {
-    char buffer[sizeof(bfs_trace_header_t) + 16 * sizeof(bfs_trace_record_t)];
-    uint32_t used = bfs_trace_ring_drain(ring, buffer, (uint32_t)sizeof(bfs_trace_header_t) +
-                                                      room * (uint32_t)sizeof(bfs_trace_record_t));
-    memcpy(header, buffer, sizeof(*header));
-    memcpy(records, buffer + sizeof(*header), header->count * sizeof(bfs_trace_record_t));
+    char buffer[sizeof(bfs_trace_header_t) + DRAIN_ROOM * sizeof(bfs_trace_record_t)];
+    uint32_t used, count;
+    if (room > DRAIN_ROOM) room = DRAIN_ROOM;
+    used = bfs_trace_ring_drain(ring, buffer, (uint32_t)sizeof(bfs_trace_header_t) +
+                                              room * (uint32_t)sizeof(bfs_trace_record_t));
+    memcpy(header, buffer, sizeof(*header)); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    count = header->count < room ? header->count : room;
+    memcpy(records, buffer + sizeof(*header), count * sizeof(bfs_trace_record_t)); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
     return used;
 }
 
