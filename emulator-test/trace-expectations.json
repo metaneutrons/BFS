@@ -1,0 +1,514 @@
+{
+ "_comment": "Hand-derived from the definitions in docs/plans/bfs-exall-result-cache-v1.md, section 'Hit-rate measurement'; the letters of a pass are its class under stamps/same kind, stamps/either kind, counter/same kind, counter/either kind (A new, B same lock, C other lock, D volume changed). The trace of a scenario must match exactly. A pass entry with 'times' stands for that many equal passes.",
+ "trace13_60": {
+  "passes": [
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 12,
+    "classes": "AAAA",
+    "name": "P1"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 12,
+    "classes": "BBBB",
+    "name": "P2"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 12,
+    "classes": "CCCC",
+    "name": "P3"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 13,
+    "classes": "DDDD",
+    "name": "P4"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 13,
+    "classes": "BBBB",
+    "name": "P5"
+   },
+   {
+    "kind": "exall",
+    "complete": false,
+    "classes": "BBBB",
+    "name": "P6 abandoned by ExAllEnd"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 13,
+    "classes": "BBBB",
+    "name": "P7"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 13,
+    "classes": "ABAB",
+    "name": "E1"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 13,
+    "classes": "BBBB",
+    "name": "E2"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 13,
+    "classes": "CCCC",
+    "name": "E3"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 13,
+    "classes": "BCDD",
+    "name": "P8 after a read"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 5,
+    "classes": "AAAA",
+    "name": "P9 other directory"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 9,
+    "classes": "BBBB",
+    "name": "P10 pattern"
+   }
+  ],
+  "abandoned": {
+   "exall": 1,
+   "exnext": 0
+  },
+  "pattern_starts": 1,
+  "directories": 2,
+  "open_passes": 0,
+  "passes_changed": {
+   "exall": 0,
+   "exnext": 0
+  }
+ },
+ "tracedeep_61": {
+  "passes": [
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 3,
+    "classes": "AAAA",
+    "times": 13,
+    "name": "first descent levels 1-13"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 2,
+    "classes": "AAAA",
+    "name": "first descent level 14"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 3,
+    "classes": "CCCC",
+    "times": 13,
+    "name": "second descent, new locks levels 1-13"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 2,
+    "classes": "CCCC",
+    "name": "second descent, new locks level 14"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 3,
+    "classes": "BBBB",
+    "times": 13,
+    "name": "third descent, same locks levels 1-13"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 2,
+    "classes": "BBBB",
+    "name": "third descent, same locks level 14"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 3,
+    "classes": "ACAC",
+    "times": 13,
+    "name": "ExNext on the first locks levels 1-13"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 2,
+    "classes": "ACAC",
+    "name": "ExNext on the first locks level 14"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 3,
+    "classes": "BBBB",
+    "times": 13,
+    "name": "ExNext again levels 1-13"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 2,
+    "classes": "BBBB",
+    "name": "ExNext again level 14"
+   }
+  ],
+  "abandoned": {
+   "exall": 0,
+   "exnext": 0
+  },
+  "directories": 14,
+  "open_passes": 0
+ },
+ "traceflat_62": {
+  "passes": [
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 600,
+    "classes": "AAAA"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 600,
+    "classes": "BBBB"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 600,
+    "classes": "ABAB"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 600,
+    "classes": "BBBB"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 600,
+    "classes": "CCCC",
+    "name": "through a new lock"
+   }
+  ],
+  "abandoned": {
+   "exall": 0,
+   "exnext": 0
+  },
+  "directories": 1,
+  "open_passes": 0
+ },
+ "tracemod_63": {
+  "passes": [
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 9,
+    "classes": "AAAA",
+    "name": "P1"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 10,
+    "classes": "DDDD",
+    "name": "P2 after a copy"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 10,
+    "classes": "BBBB",
+    "name": "P3"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 10,
+    "classes": "DDDD",
+    "name": "P4 after a rename"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 9,
+    "classes": "DDDD",
+    "name": "P5 after a delete"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 9,
+    "classes": "BBBB",
+    "name": "P6"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 9,
+    "classes": "DDDD",
+    "name": "P7 after a change in another directory"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 9,
+    "classes": "BBBB",
+    "name": "P8"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 9,
+    "classes": "BBBB",
+    "name": "P9 the volume changes during the pass"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 9,
+    "classes": "DDDD",
+    "name": "P10 P9 left no record"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 9,
+    "classes": "BBBB",
+    "name": "P11"
+   }
+  ],
+  "abandoned": {
+   "exall": 0,
+   "exnext": 0
+  },
+  "passes_changed": {
+   "exall": 1,
+   "exnext": 0
+  },
+  "directories": 1,
+  "open_passes": 0
+ },
+ "traceread_64": {
+  "passes": [
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 5,
+    "classes": "AAAA",
+    "name": "P1"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 5,
+    "classes": "BBDD",
+    "name": "P2 after reads"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 5,
+    "classes": "BBBB",
+    "name": "P3"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 5,
+    "classes": "ABAD",
+    "name": "E1 after a read"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 5,
+    "classes": "BBBB",
+    "name": "E2"
+   }
+  ],
+  "abandoned": {
+   "exall": 0,
+   "exnext": 0
+  },
+  "passes_changed": {
+   "exall": 0,
+   "exnext": 0
+  },
+  "directories": 1,
+  "open_passes": 0
+ },
+ "tracepat_65": {
+  "passes": [
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 4,
+    "classes": "AAAA",
+    "name": "P1 #?.txt"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 10,
+    "classes": "BBBB",
+    "name": "P2 all"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 3,
+    "classes": "BBBB",
+    "name": "P3 #?.iff"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 7,
+    "classes": "BBBB",
+    "name": "P4 (a|c)#?"
+   }
+  ],
+  "abandoned": {
+   "exall": 0,
+   "exnext": 0
+  },
+  "pattern_starts": 3,
+  "directories": 1,
+  "open_passes": 0
+ },
+ "traceabort_66": {
+  "passes": [
+   {
+    "kind": "exall",
+    "complete": false,
+    "classes": "AAAA",
+    "name": "P1 ExAllEnd"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 5,
+    "classes": "AAAA",
+    "name": "P2"
+   },
+   {
+    "kind": "exall",
+    "complete": false,
+    "classes": "BBBB",
+    "name": "P3 restarted"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 5,
+    "classes": "BBBB",
+    "name": "P4"
+   },
+   {
+    "kind": "exall",
+    "complete": false,
+    "classes": "BBBB",
+    "name": "P5 UnLock"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 5,
+    "classes": "CCCC",
+    "name": "P6 new lock"
+   },
+   {
+    "kind": "exnext",
+    "complete": false,
+    "entries": 2,
+    "classes": "ABAB",
+    "name": "E1 UnLock"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 5,
+    "classes": "ACAC",
+    "name": "E2 new lock"
+   }
+  ],
+  "abandoned": {
+   "exall": 3,
+   "exnext": 1
+  },
+  "directories": 1,
+  "open_passes": 0
+ },
+ "tracemix_67": {
+  "passes": [
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 5,
+    "classes": "AAAA",
+    "name": "A1 while E1 runs"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 5,
+    "classes": "AAAA",
+    "name": "E1 completes first"
+   },
+   {
+    "kind": "exall",
+    "complete": true,
+    "entries": 5,
+    "classes": "BBBB",
+    "name": "A2"
+   },
+   {
+    "kind": "exnext",
+    "complete": true,
+    "entries": 5,
+    "classes": "BCBC",
+    "name": "E2"
+   }
+  ],
+  "abandoned": {
+   "exall": 0,
+   "exnext": 0
+  },
+  "directories": 1,
+  "open_passes": 0
+ }
+}

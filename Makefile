@@ -125,7 +125,8 @@ AROS_DOS_NAME_TEST_BIN = $(BUILD_HOST)/test_dos_name_aros_profile
 	linux-qualification-soak-preflight linux-qualification-soak-verify qualification-tests \
 	fault-qualification fault-qualification-verify amiga-fs-compare-bench amiga-fs-profile-bench \
 	core-workload-profile \
-	amiga-perf-probe-handler amiga-write-perf-probe-handler amiga-write-fs-compare-bench
+	amiga-perf-probe-handler amiga-write-perf-probe-handler amiga-write-fs-compare-bench \
+	amiga-trace-handler amiga-trace-guest trace-scenarios
 
 .PHONY: fuse
 
@@ -254,7 +255,7 @@ sanitize:
 		-fno-omit-frame-pointer -fsanitize=address,undefined $(INCLUDES) \
 		-DBFS_HOST=1 -D_POSIX_C_SOURCE=200809L'
 
-tools: $(BUILD_HOST)/bfs
+tools: $(BUILD_HOST)/bfs $(TRACE_IMAGE_TOOL)
 
 conformance: $(CONFORMANCE_CORE) $(CONFORMANCE_POSIX)
 
@@ -271,6 +272,13 @@ $(CONFORMANCE_POSIX): tools/bfs-conformance-posix.c
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ $<
 
 $(CONFORMANCE_FIXTURE): tests/conformance/fixture_writer.c $(HOST_LIB) $(HOST_POSIX_OBJ) $(CORE_HEADERS)
+	@mkdir -p $(BUILD_HOST)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ $< $(HOST_POSIX_OBJ) $(HOST_LIB)
+
+# The image of the trace scenarios, filled through the core API with no clock.
+TRACE_IMAGE_TOOL = $(BUILD_HOST)/bfs-trace-image
+
+$(TRACE_IMAGE_TOOL): tools/bfs-trace-image.c $(HOST_LIB) $(HOST_POSIX_OBJ) $(CORE_HEADERS)
 	@mkdir -p $(BUILD_HOST)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ $< $(HOST_POSIX_OBJ) $(HOST_LIB)
 
@@ -353,6 +361,31 @@ amiga-perf-probe-handler:
 	$(AMIGA_CC) $(AMIGA_CFLAGS) -DBFS_PERF_PROBE=1 $(AMIGA_WRITE_PROBE_FLAGS) -o $(BUILD_AMIGA)/$(AMIGA_PROBE_FILE) \
 		$(AMIGA_SRCS) src/amiga/perf_probe.c \
 		-nostdlib -L$(AMIGA_PREFIX)/libnix/lib -L$(AMIGA_PREFIX)/lib -lamiga -lgcc -lnix -s
+
+# Handler with the event trace (BFS_TRACE, docs/exall-trace.md) for the trace
+# scenarios and for real-use capture. Built with the flags of `make amiga`; never a
+# release artifact. Without the flag the handler is byte-identical to `make amiga`.
+BFS_TRACE_HANDLER = $(BUILD_AMIGA)/bfshandler-trace
+BFS_TRACE_GUEST = $(BUILD_AMIGA)/bfs-test-trace
+
+amiga-trace-handler:
+	@mkdir -p $(BUILD_AMIGA)
+	$(AMIGA_CC) $(AMIGA_CFLAGS) -DBFS_TRACE=1 -o $(BFS_TRACE_HANDLER) \
+		$(AMIGA_SRCS) src/amiga/trace.c \
+		-nostdlib -L$(AMIGA_PREFIX)/libnix/lib -L$(AMIGA_PREFIX)/lib -lamiga -lgcc -lnix -s
+
+# The guest with the trace scenarios of tools/bfs-test-cases.def.
+amiga-trace-guest:
+	@mkdir -p $(BUILD_AMIGA)
+	$(AMIGA_CC) $(AMIGA_TEST_TOOL_FLAGS) -DBFS_TRACE_SCENARIOS=1 \
+		-o $(BFS_TRACE_GUEST) tools/bfs-test.c $(AMIGA_TOOL_LDFLAGS)
+
+# The trace scenarios in FS-UAE on the AROS ROM (docs/exall-trace.md). TRACE_SCENARIO_ARGS
+# is passed on, for example "--repeat 2" or "--lane kickstart".
+TRACE_SCENARIO_ARGS ?=
+
+trace-scenarios: amiga-trace-handler amiga-trace-guest $(TRACE_IMAGE_TOOL)
+	@emulator-test/trace-scenarios.sh $(TRACE_SCENARIO_ARGS)
 
 amiga-write-perf-probe-handler: AMIGA_WRITE_PROBE_FLAGS = $(WRITE_PROBE_FLAGS)
 amiga-write-perf-probe-handler: AMIGA_PROBE_FILE = bfshandler-write-probe
