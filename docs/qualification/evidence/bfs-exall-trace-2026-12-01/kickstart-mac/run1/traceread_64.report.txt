@@ -1,0 +1,53 @@
+ExAll and ExNext hit rate from the event trace
+============================================================
+19 records, 5 passes, 1 directories with a complete pass, 0 remounts
+Primary count (tree stamps decide, latest complete pass of the same kind):
+  class              ExAll starts  ExAll entries  ExNext starts  ExNext entries  of ExAll  of ExNext
+  A new                         1              5              1               5     20.0%      20.0%
+  B same lock                   2             10              1               5     40.0%      20.0%
+  C other lock                  0              0              0               0      0.0%       0.0%
+  D volume changed              0              0              0               0      0.0%       0.0%
+
+Entries listed: 25 (ExAll 15, ExNext 10), starts: 5
+Calls: ExAll 3, ExNext 12; passes with a pattern: 0
+Passes complete/abandoned/volume changed during the pass: exall 3/0/0, exnext 2/0/0; entries of calls without a start: 0
+Volume-change packets: 4 (counter 26)
+
+Decision rule (thresholds of the plan, accepted by Fabian on 23 October 2026, fixed)
+  Enough data (at least 2000 entries and 100 starts): NO
+  Rule 2, cache owned by the lock: ExAll entries of class B = 40.0 % of all entries (threshold 25 %)
+  Rule 3, cache that survives UnLock: B and C = 40.0 % (threshold 40 %)
+  Class D = 0.0 % of the ExAll entries, ExNext = 40.0 % of all entries
+  Result: no decision: not enough data
+
+For comparison: tree stamps, latest complete pass of either kind (a cache that ExNext also fills):
+  class              ExAll starts  ExAll entries  ExNext starts  ExNext entries  of ExAll  of ExNext
+  A new                         1              5              0               0     20.0%       0.0%
+  B same lock                   2             10              2              10     40.0%      40.0%
+  C other lock                  0              0              0               0      0.0%       0.0%
+  D volume changed              0              0              0               0      0.0%       0.0%
+
+For comparison: the packet counter of the bound as the validity test (coarser: every close of a file counts):
+  class              ExAll starts  ExAll entries  ExNext starts  ExNext entries  of ExAll  of ExNext
+  A new                         1              5              1               5     20.0%      20.0%
+  B same lock                   1              5              1               5     20.0%      20.0%
+  C other lock                  0              0              0               0      0.0%       0.0%
+  D volume changed              1              5              0               0     20.0%       0.0%
+
+For comparison: packet counter, either kind:
+  class              ExAll starts  ExAll entries  ExNext starts  ExNext entries  of ExAll  of ExNext
+  A new                         1              5              0               0     20.0%       0.0%
+  B same lock                   1              5              1               5     20.0%      20.0%
+  C other lock                  0              0              0               0      0.0%       0.0%
+  D volume changed              1              5              1               5     20.0%      20.0%
+
+Simulated result cache (ExAll only; listings held, least recently used out first)
+  model                       listings  hit starts  hit entries  of ExAll   of all  evictions
+  owned by the lock                 64     2/3               10     66.7%    40.0%          0
+  survives UnLock                   64     2/3               10     66.7%    40.0%          0
+  owned by the lock                512     2/3               10     66.7%    40.0%          0
+  survives UnLock                  512     2/3               10     66.7%    40.0%          0
+  owned by the lock          unbounded     2/3               10     66.7%    40.0%          0
+  survives UnLock            unbounded     2/3               10     66.7%    40.0%          0
+
+The numbers show one use of one emulated machine. They count entries, not time. A scripted run checks the tool and is not evidence of real use.

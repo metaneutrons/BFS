@@ -1,0 +1,53 @@
+# bfs-exall-trace 1
+seq=0 ev=lock_new flags=dir packet=8 lock=1 dir=1
+seq=1 ev=lock_new flags=dir packet=8 lock=2 dir=1
+seq=2 ev=volume packet=21 lock=0 dir=0 changes=1 repeat=1 post=8166.0.0.0.8164.0.0
+seq=3 ev=lock_free flags=dir packet=15 lock=1 dir=1 changes=1
+seq=4 ev=lock_free flags=dir packet=15 lock=2 dir=1 changes=1
+seq=5 ev=lock_new flags=dir packet=8 lock=3 dir=1 changes=1
+seq=6 ev=lock_new flags=dir packet=8 lock=4 dir=1 changes=1
+seq=7 ev=lock_new flags=dir packet=8 lock=5 lock2=4 dir=15 changes=1
+seq=8 ev=lock_free flags=dir packet=15 lock=5 dir=15 changes=1
+seq=9 ev=lock_new flags=dir packet=8 lock=6 lock2=4 dir=15 changes=1
+seq=10 ev=exnext flags=start packet=24 lock=6 dir=15 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=11 ev=lock_new flags=dir packet=19 lock=7 lock2=6 dir=15 changes=1
+seq=12 ev=exnext packet=24 lock=6 dir=15 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=13 ev=exnext packet=24 lock=6 dir=15 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=14 ev=exnext packet=24 lock=6 dir=15 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=15 ev=exnext packet=24 lock=6 dir=15 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=16 ev=exnext flags=done packet=24 lock=6 dir=15 error=232 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=17 ev=lock_free flags=dir packet=15 lock=6 dir=15 changes=1
+seq=18 ev=lock_free flags=dir packet=15 lock=7 dir=15 changes=1
+seq=19 ev=lock_free flags=dir packet=15 lock=3 dir=1 changes=1
+seq=20 ev=lock_free flags=dir packet=15 lock=4 dir=1 changes=1
+seq=21 ev=lock_new flags=dir packet=8 lock=8 dir=2 changes=1
+seq=22 ev=lock_new flags=dir packet=8 lock=9 dir=1 changes=1
+seq=23 ev=lock_free flags=dir packet=15 lock=9 dir=1 changes=1
+seq=24 ev=lock_new flags=dir packet=29 lock=10 lock2=8 dir=1 changes=1
+seq=25 ev=lock_new flags=dir packet=8 lock=11 dir=1 changes=1
+seq=26 ev=lock_free flags=dir packet=15 lock=11 dir=1 changes=1
+seq=27 ev=lock_new flags=dir packet=8 lock=12 dir=1 changes=1
+seq=28 ev=lock_free flags=dir packet=15 lock=12 dir=1 changes=1
+seq=29 ev=lock_new flags=dir packet=8 lock=13 dir=1 changes=1
+seq=30 ev=lock_new flags=dir packet=8 lock=14 lock2=13 dir=2 changes=1
+seq=31 ev=lock_new flags=dir packet=29 lock=15 lock2=14 dir=1 changes=1
+seq=32 ev=lock_free flags=dir packet=15 lock=14 dir=2 changes=1
+seq=33 ev=lock_free flags=dir packet=15 lock=15 dir=1 changes=1
+seq=34 ev=lock_new flags=dir packet=8 lock=16 lock2=13 dir=2 changes=1
+seq=35 ev=exnext flags=start packet=24 lock=16 dir=2 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=36 ev=exnext packet=24 lock=16 dir=2 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=37 ev=exnext packet=24 lock=16 dir=2 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=38 ev=exnext packet=24 lock=16 dir=2 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=39 ev=exnext packet=24 lock=16 dir=2 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=40 ev=exnext packet=24 lock=16 dir=2 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=41 ev=exnext packet=24 lock=16 dir=2 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=42 ev=exnext packet=24 lock=16 dir=2 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=43 ev=exnext packet=24 lock=16 dir=2 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=44 ev=exnext packet=24 lock=16 dir=2 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=45 ev=exnext packet=24 lock=16 dir=2 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=46 ev=exnext packet=24 lock=16 dir=2 entries=1 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=47 ev=exnext flags=done packet=24 lock=16 dir=2 error=232 changes=1 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=48 ev=lock_free flags=dir packet=15 lock=10 dir=1 changes=1
+seq=49 ev=lock_free flags=dir packet=15 lock=8 dir=2 changes=1
+seq=50 ev=lock_new flags=dir packet=8 lock=17 dir=2 changes=1
+seq=51 ev=lock_free flags=dir packet=15 lock=17 dir=2 changes=1

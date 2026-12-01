@@ -1,0 +1,67 @@
+# bfs-exall-trace 1
+seq=0 ev=lock_new flags=dir packet=8 lock=1 dir=2
+seq=1 ev=exall flags=done,start packet=1033 lock=1 dir=2 entries=12 error=232 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=2 ev=exall flags=done,start packet=1033 lock=1 dir=2 entries=12 error=232 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=3 ev=lock_free flags=dir packet=15 lock=1 dir=2
+seq=4 ev=lock_new flags=dir packet=8 lock=2 dir=2
+seq=5 ev=exall flags=done,start packet=1033 lock=2 dir=2 entries=12 error=232 pre=8166.0.0.0.8164.0.0 post=8166.0.0.0.8164.0.0
+seq=6 ev=volume packet=1006 lock=0 dir=0 changes=1 repeat=1 post=8129.3.0.0.8170.3.0
+seq=7 ev=volume packet=87 lock=0 dir=0 changes=2 repeat=1 post=8129.3.0.0.8170.4.1
+seq=8 ev=volume packet=1007 lock=0 dir=0 changes=3 repeat=1 post=8129.3.0.0.8170.4.1
+seq=9 ev=volume packet=27 lock=0 dir=0 changes=4 repeat=1 post=8129.3.0.0.8170.4.2
+seq=10 ev=exall flags=done,start packet=1033 lock=2 dir=2 entries=13 error=232 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=11 ev=exall flags=done,start packet=1033 lock=2 dir=2 entries=13 error=232 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=12 ev=exall flags=start packet=1033 lock=2 dir=2 entries=4 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=13 ev=exall_end packet=1035 lock=2 dir=2 changes=4
+seq=14 ev=exall flags=done,start packet=1033 lock=2 dir=2 entries=13 error=232 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=15 ev=exnext flags=start packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=16 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=17 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=18 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=19 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=20 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=21 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=22 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=23 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=24 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=25 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=26 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=27 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=28 ev=exnext flags=done packet=24 lock=2 dir=2 error=232 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=29 ev=exnext flags=start packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=30 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=31 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=32 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=33 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=34 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=35 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=36 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=37 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=38 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=39 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=40 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=41 ev=exnext packet=24 lock=2 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=42 ev=exnext flags=done packet=24 lock=2 dir=2 error=232 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=43 ev=lock_new flags=dir packet=8 lock=3 dir=2 changes=4
+seq=44 ev=exnext flags=start packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=45 ev=exnext packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=46 ev=exnext packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=47 ev=exnext packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=48 ev=exnext packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=49 ev=exnext packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=50 ev=exnext packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=51 ev=exnext packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=52 ev=exnext packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=53 ev=exnext packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=54 ev=exnext packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=55 ev=exnext packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=56 ev=exnext packet=24 lock=3 dir=2 entries=1 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=57 ev=exnext flags=done packet=24 lock=3 dir=2 error=232 changes=4 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=58 ev=volume packet=1007 lock=0 dir=0 changes=5 repeat=1 post=8129.3.0.0.8170.4.2
+seq=59 ev=exall flags=done,start packet=1033 lock=2 dir=2 entries=13 error=232 changes=5 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=60 ev=lock_new flags=dir packet=8 lock=4 dir=15 changes=5
+seq=61 ev=exall flags=done,start packet=1033 lock=4 dir=15 entries=5 error=232 changes=5 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=62 ev=exall flags=done,pattern,start packet=1033 lock=2 dir=2 entries=9 error=232 changes=5 pre=8129.3.0.0.8170.4.2 post=8129.3.0.0.8170.4.2
+seq=63 ev=lock_free flags=dir packet=15 lock=4 dir=15 changes=5
+seq=64 ev=lock_free flags=dir packet=15 lock=3 dir=2 changes=5
+seq=65 ev=lock_free flags=dir packet=15 lock=2 dir=2 changes=5

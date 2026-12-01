@@ -1,0 +1,7 @@
+# bfs-exall-trace 1
+seq=0 ev=lock_new flags=dir packet=8 lock=52 dir=678 changes=26
+seq=1 ev=exall flags=done,pattern,start packet=1033 lock=52 dir=678 entries=4 error=232 changes=26 pre=8129.19.0.0.8132.19.8 post=8129.19.0.0.8132.19.8
+seq=2 ev=exall flags=done,start packet=1033 lock=52 dir=678 entries=10 error=232 changes=26 pre=8129.19.0.0.8132.19.8 post=8129.19.0.0.8132.19.8
+seq=3 ev=exall flags=done,pattern,start packet=1033 lock=52 dir=678 entries=3 error=232 changes=26 pre=8129.19.0.0.8132.19.8 post=8129.19.0.0.8132.19.8
+seq=4 ev=exall flags=done,pattern,start packet=1033 lock=52 dir=678 entries=7 error=232 changes=26 pre=8129.19.0.0.8132.19.8 post=8129.19.0.0.8132.19.8
+seq=5 ev=lock_free flags=dir packet=15 lock=52 dir=678 changes=26

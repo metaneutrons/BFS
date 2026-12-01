@@ -1,0 +1,54 @@
+ExAll and ExNext hit rate from the event trace
+============================================================
+52 records, 2 passes, 2 directories with a complete pass, 0 remounts
+Primary count (tree stamps decide, latest complete pass of the same kind):
+  class              ExAll starts  ExAll entries  ExNext starts  ExNext entries  of ExAll  of ExNext
+  A new                         0              0              2              17      0.0%     100.0%
+  B same lock                   0              0              0               0      0.0%       0.0%
+  C other lock                  0              0              0               0      0.0%       0.0%
+  D volume changed              0              0              0               0      0.0%       0.0%
+
+Entries listed: 17 (ExAll 0, ExNext 17), starts: 2
+Calls: ExAll 0, ExNext 19; passes with a pattern: 0
+Passes complete/abandoned/volume changed during the pass: exall 0/0/0, exnext 2/0/0; entries of calls without a start: 0
+Volume-change packets: 1 (counter 1)
+
+Decision rule (thresholds of the plan, accepted by Fabian on 23 October 2026, fixed)
+  Enough data (at least 2000 entries and 100 starts): NO
+  Rule 2, cache owned by the lock: ExAll entries of class B = 0.0 % of all entries (threshold 25 %)
+  Rule 3, cache that survives UnLock: B and C = 0.0 % (threshold 40 %)
+  Class D = 0.0 % of the ExAll entries, ExNext = 100.0 % of all entries
+  Result: no decision: not enough data
+  Note: No program called ExAll in this trace. The rule says nothing about an ExAll cache, whatever result it prints: there was nothing to count.
+
+For comparison: tree stamps, latest complete pass of either kind (a cache that ExNext also fills):
+  class              ExAll starts  ExAll entries  ExNext starts  ExNext entries  of ExAll  of ExNext
+  A new                         0              0              2              17      0.0%     100.0%
+  B same lock                   0              0              0               0      0.0%       0.0%
+  C other lock                  0              0              0               0      0.0%       0.0%
+  D volume changed              0              0              0               0      0.0%       0.0%
+
+For comparison: the packet counter of the bound as the validity test (coarser: every close of a file counts):
+  class              ExAll starts  ExAll entries  ExNext starts  ExNext entries  of ExAll  of ExNext
+  A new                         0              0              2              17      0.0%     100.0%
+  B same lock                   0              0              0               0      0.0%       0.0%
+  C other lock                  0              0              0               0      0.0%       0.0%
+  D volume changed              0              0              0               0      0.0%       0.0%
+
+For comparison: packet counter, either kind:
+  class              ExAll starts  ExAll entries  ExNext starts  ExNext entries  of ExAll  of ExNext
+  A new                         0              0              2              17      0.0%     100.0%
+  B same lock                   0              0              0               0      0.0%       0.0%
+  C other lock                  0              0              0               0      0.0%       0.0%
+  D volume changed              0              0              0               0      0.0%       0.0%
+
+Simulated result cache (ExAll only; listings held, least recently used out first)
+  model                       listings  hit starts  hit entries  of ExAll   of all  evictions
+  owned by the lock                 64     0/0                0      0.0%     0.0%          0
+  survives UnLock                   64     0/0                0      0.0%     0.0%          0
+  owned by the lock                512     0/0                0      0.0%     0.0%          0
+  survives UnLock                  512     0/0                0      0.0%     0.0%          0
+  owned by the lock          unbounded     0/0                0      0.0%     0.0%          0
+  survives UnLock            unbounded     0/0                0      0.0%     0.0%          0
+
+The numbers show one use of one emulated machine. They count entries, not time. A scripted run checks the tool and is not evidence of real use.
