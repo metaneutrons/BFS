@@ -513,6 +513,66 @@ class CompareRuns(unittest.TestCase):
         self.assertEqual(len(failures), 2)
 
 
+class CommandLine(unittest.TestCase):
+    def setUp(self):
+        import contextlib
+        import tempfile
+        self.contextlib = contextlib
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.bin = self.dir / "session.bin"
+        self.bin.write_bytes(et.encode_binary(HitRateFixture().build().records))
+
+    def run_main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with self.contextlib.redirect_stdout(out), self.contextlib.redirect_stderr(err):
+            code = et.main([str(a) for a in args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_decode_classify_and_check_run_on_a_valid_trace(self):
+        text = self.dir / "session.trace"
+        self.assertEqual(self.run_main("decode", self.bin, "-o", text)[0], 0)
+        code, out, _ = self.run_main("classify", text, "--json", self.dir / "r.json")
+        self.assertEqual(code, 0)
+        self.assertIn("Decision rule", out)
+        self.assertEqual(json.loads((self.dir / "r.json").read_text())["passes"][0]["classes"], "AAAA")
+        expected = self.dir / "expected.json"
+        expected.write_text(json.dumps({"x": {"passes": [{"classes": "AAAA"}] + [{}] * 12}}))
+        self.assertEqual(self.run_main("check", text, expected, "--scenario", "x")[0], 0)
+        self.assertEqual(self.run_main("check", text, expected, "--scenario", "absent")[0], 2)
+
+    def test_a_marked_trace_decodes_with_exit_3_and_is_then_refused(self):
+        text = self.dir / "marked.trace"
+        code, _, err = self.run_main("decode", self.bin, "--mark-invalid", "no final drain", "-o", text)
+        self.assertEqual(code, 3)
+        self.assertIn("INVALID: no final drain", err)
+        self.assertIn("# INVALID: no final drain", text.read_text())
+        self.assertEqual(self.run_main("classify", text)[0], 2)
+        self.assertEqual(self.run_main("check", text, self.dir / "x.json")[0], 2)
+
+    def test_a_trace_with_a_gap_is_refused_by_classify(self):
+        records = HitRateFixture().build().records
+        self.bin.write_bytes(et.encode_binary(records[:3] + records[4:]))
+        code, _, err = self.run_main("classify", self.bin)
+        self.assertEqual(code, 2)
+        self.assertIn("invalid", err)
+
+    def test_compare_prints_findings(self):
+        a, b = self.dir / "a", self.dir / "b"
+        for d in (a, b):
+            d.mkdir()
+            (d / "s.trace").write_text(et.format_text(HitRateFixture().build()), encoding="ascii")
+        code, out, _ = self.run_main("compare", a, b, "--labels", "aros", "kickstart")
+        self.assertEqual(code, 0)
+        self.assertIn("identical classes and identical packet use", out)
+
+    def test_not_a_trace_file_is_an_error(self):
+        junk = self.dir / "junk"
+        junk.write_bytes(b"this is not a trace at all, only some bytes")
+        self.assertEqual(self.run_main("classify", junk)[0], 2)
+
+
 class Report(unittest.TestCase):
     def test_report_and_json_run_on_the_fixture(self):
         trace = HitRateFixture().build()

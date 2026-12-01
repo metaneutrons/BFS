@@ -149,7 +149,8 @@ succeeds, because a missing bucket must not break a build that the AROS lane has
 That would let the lane decay unnoticed, so once it has run green once, set the repository variable
 `BFS_ASSETS_REQUIRED` to `true`: from then on a missing configuration on `main` fails the job.
 
-The real-use capture of the plan's hit-rate measurement (`make exall-capture`) is local only; see
+The real-use capture of the plan's hit-rate measurement (`make exall-capture`) is local only and needs
+the Workbench disks and `xdftool`; see
 `docs/exall-trace.md`.
 
 ## Kickstart Runs

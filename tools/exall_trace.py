@@ -701,6 +701,9 @@ def main(argv=None):
     decode_parser = sub.add_parser("decode", help="binary trace to the text form")
     decode_parser.add_argument("trace")
     decode_parser.add_argument("-o", "--output")
+    decode_parser.add_argument("--mark-invalid", action="append", default=[], metavar="REASON",
+                               help="record a problem that the file itself cannot show, for "
+                                    "example a capture that ended without its final drain")
     classify_parser = sub.add_parser("classify", help="classes, decision rule, cache simulation")
     classify_parser.add_argument("trace")
     classify_parser.add_argument("--json")
@@ -732,6 +735,7 @@ def main(argv=None):
             return 1 if failures or not compared else 0
         trace = load(args.trace)
         if args.command == "decode":
+            trace.problems.extend(args.mark_invalid)
             text = format_text(trace)
             if args.output:
                 Path(args.output).write_text(text, encoding="ascii")

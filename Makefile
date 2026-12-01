@@ -126,7 +126,7 @@ AROS_DOS_NAME_TEST_BIN = $(BUILD_HOST)/test_dos_name_aros_profile
 	fault-qualification fault-qualification-verify amiga-fs-compare-bench amiga-fs-profile-bench \
 	core-workload-profile \
 	amiga-perf-probe-handler amiga-write-perf-probe-handler amiga-write-fs-compare-bench \
-	amiga-trace-handler amiga-trace-guest trace-scenarios
+	amiga-trace-handler amiga-trace-guest amiga-trace-capture trace-scenarios exall-capture
 
 .PHONY: fuse
 
@@ -374,6 +374,14 @@ amiga-trace-handler:
 		$(AMIGA_SRCS) src/amiga/trace.c \
 		-nostdlib -L$(AMIGA_PREFIX)/libnix/lib -L$(AMIGA_PREFIX)/lib -lamiga -lgcc -lnix -s
 
+# The guest that drains the trace during a real-use capture (emulator-test/exall-capture.sh).
+BFS_TRACE_CAPTURE = $(BUILD_AMIGA)/bfs-trace-capture
+
+amiga-trace-capture:
+	@mkdir -p $(BUILD_AMIGA)
+	$(AMIGA_CC) $(AMIGA_TEST_TOOL_FLAGS) -o $(BFS_TRACE_CAPTURE) tools/bfs-trace-capture.c \
+		$(AMIGA_TOOL_LDFLAGS)
+
 # The guest with the trace scenarios of tools/bfs-test-cases.def.
 amiga-trace-guest:
 	@mkdir -p $(BUILD_AMIGA)
@@ -386,6 +394,13 @@ TRACE_SCENARIO_ARGS ?=
 
 trace-scenarios: amiga-trace-handler amiga-trace-guest $(TRACE_IMAGE_TOOL)
 	@emulator-test/trace-scenarios.sh $(TRACE_SCENARIO_ARGS)
+
+# Real-use capture, local only (emulator-test/exall-capture.sh names what it needs).
+# CAPTURE_ARGS is passed on: "--selftest" runs it headless and checks that it works.
+CAPTURE_ARGS ?=
+
+exall-capture: amiga-trace-handler amiga-trace-capture $(TRACE_IMAGE_TOOL)
+	@emulator-test/exall-capture.sh $(CAPTURE_ARGS)
 
 amiga-write-perf-probe-handler: AMIGA_WRITE_PROBE_FLAGS = $(WRITE_PROBE_FLAGS)
 amiga-write-perf-probe-handler: AMIGA_PROBE_FILE = bfshandler-write-probe
