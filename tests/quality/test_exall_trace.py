@@ -466,6 +466,53 @@ class Expectations(unittest.TestCase):
         self.assertTrue(et.check_expectation(result, {"passes": [{}] * 14}))
 
 
+class CompareRuns(unittest.TestCase):
+    def write(self, directory, trace, name="scenario"):
+        directory.mkdir(exist_ok=True)
+        (directory / f"{name}.trace").write_text(et.format_text(trace), encoding="ascii")
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.a, self.b = Path(self.tmp.name) / "a", Path(self.tmp.name) / "b"
+
+    def test_identical_traces_compare_identical(self):
+        trace = HitRateFixture().build()
+        self.write(self.a, trace)
+        self.write(self.b, trace)
+        compared, failures, findings = et.compare_dirs(self.a, self.b)
+        self.assertEqual((compared, failures, findings), (1, [], []))
+
+    def test_other_packets_are_a_finding_not_a_failure(self):
+        trace = HitRateFixture().build()
+        records = [et.Record(**{**r.__dict__, "packet": 19}) if r.event == "lock_new" else r
+                   for r in trace.records]
+        self.write(self.a, trace)
+        self.write(self.b, et.Trace(records))
+        compared, failures, findings = et.compare_dirs(self.a, self.b, ("aros", "kickstart"))
+        self.assertEqual(failures, [])
+        self.assertTrue(any("lock events" in f and "aros" in f for f in findings))
+
+    def test_other_classes_are_a_failure(self):
+        trace = HitRateFixture().build()
+        # The volume stamps before the fourth pass equal the earlier ones: P4 is B, not D.
+        records = list(trace.records)
+        fourth = [i for i, r in enumerate(records) if r.event == "exall" and "start" in r.flags][3]
+        records[fourth] = et.Record(**{**records[fourth].__dict__, "pre": (1,) * 7})
+        self.write(self.a, trace)
+        self.write(self.b, et.Trace(records))
+        compared, failures, findings = et.compare_dirs(self.a, self.b)
+        self.assertTrue(any("pass 4" in f for f in failures), failures)
+
+    def test_a_scenario_in_only_one_directory_is_a_failure(self):
+        self.write(self.a, HitRateFixture().build(), "one")
+        self.write(self.b, HitRateFixture().build(), "two")
+        compared, failures, _ = et.compare_dirs(self.a, self.b)
+        self.assertEqual(compared, 0)
+        self.assertEqual(len(failures), 2)
+
+
 class Report(unittest.TestCase):
     def test_report_and_json_run_on_the_fixture(self):
         trace = HitRateFixture().build()

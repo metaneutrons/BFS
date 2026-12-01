@@ -13,6 +13,7 @@ of several sizes, which the plan does not ask for and the rule does not use.
     exall_trace.py decode TRACE.bin [-o TRACE.trace]
     exall_trace.py classify TRACE.bin|TRACE.trace [--json OUT] [--capacity N ...]
     exall_trace.py check TRACE.bin|TRACE.trace EXPECTED.json [--scenario NAME]
+    exall_trace.py compare DIR_A DIR_B          the decoded traces of two runs, say two ROMs
 
 A trace with a gap, a loss or a truncated answer is invalid. Decoding says so
 and classifying refuses it, because a number computed from half a trace looks
@@ -653,6 +654,44 @@ def check_expectation(result, expected):
     return problems
 
 
+# ── Comparing two runs of the scenarios ──────────────────────────────────────
+
+
+def compare_dirs(first, second, labels=("first", "second")):
+    """Compare the decoded traces (NAME.trace) of two directories scenario by scenario.
+    The classes must be equal: that is a failure. Differences in the packets that
+    created locks, in the packets that changed the volume and in the number of calls
+    are findings, reported and not failed: they are a property of the ROM's dos.library."""
+    failures, findings, compared = [], [], 0
+    names = sorted(p.stem for p in Path(first).glob("*.trace") if (Path(second) / p.name).exists())
+    missing = sorted({p.stem for p in Path(first).glob("*.trace")} ^
+                     {p.stem for p in Path(second).glob("*.trace")})
+    for name in missing:
+        failures.append(f"{name}: present in only one of the two directories")
+    for name in names:
+        results = [classify(load(Path(d) / f"{name}.trace")) for d in (first, second)]
+        compared += 1
+        shape = [[(p.kind, p.entries, p.complete, p.abandoned, p.letters()) for p in r.passes]
+                 for r in results]
+        if shape[0] != shape[1]:
+            for index, (a, b) in enumerate(zip(*shape), 1):
+                if a != b:
+                    failures.append(f"{name}: pass {index} is {a} on {labels[0]}, {b} on {labels[1]}")
+            if len(shape[0]) != len(shape[1]):
+                failures.append(f"{name}: {len(shape[0])} passes on {labels[0]}, "
+                                f"{len(shape[1])} on {labels[1]}")
+        for what, getters in (("lock events (new/free, packet)", lambda r: r.lock_events),
+                              ("volume-change packets", lambda r: r.volume_packets),
+                              ("calls", lambda r: r.calls),
+                              ("entries returned", lambda r: r.entries_returned)):
+            a, b = getters(results[0]), getters(results[1])
+            for key in sorted(set(a) | set(b), key=str):
+                if a.get(key, 0) != b.get(key, 0):
+                    findings.append(f"{name}: {what} {key}: {labels[0]} {a.get(key, 0)}, "
+                                    f"{labels[1]} {b.get(key, 0)}")
+    return compared, failures, findings
+
+
 # ── Command line ─────────────────────────────────────────────────────────────
 
 
@@ -672,9 +711,25 @@ def main(argv=None):
     check_parser.add_argument("trace")
     check_parser.add_argument("expected")
     check_parser.add_argument("--scenario", help="the entry of EXPECTED to compare with")
+    compare_parser = sub.add_parser("compare", help="compare the decoded traces of two runs")
+    compare_parser.add_argument("first")
+    compare_parser.add_argument("second")
+    compare_parser.add_argument("--labels", nargs=2, default=("first", "second"))
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "compare":
+            compared, failures, findings = compare_dirs(args.first, args.second, tuple(args.labels))
+            print(f"{compared} scenarios compared, {args.labels[0]} against {args.labels[1]}")
+            for line in failures:
+                print(f"CLASSES DIFFER: {line}")
+            for line in findings:
+                print(f"FINDING: {line}")
+            if not failures and not findings:
+                print("identical classes and identical packet use")
+            elif not failures:
+                print("identical classes; the packet use differs as listed")
+            return 1 if failures or not compared else 0
         trace = load(args.trace)
         if args.command == "decode":
             text = format_text(trace)

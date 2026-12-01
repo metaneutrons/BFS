@@ -1,0 +1,9 @@
+# Licensed Amiga files that tests may use but the repository never holds. They live
+# in a private S3-compatible bucket; tools/fetch-amiga-assets.sh downloads one and
+# refuses it unless its SHA-256 is the one written here. A hash is not a copy.
+#
+# sha256  object key in the bucket  local file name
+#
+# The object key carries the SHA-256, so a key names exactly one file. Add a line
+# when a file is uploaded; never change a line, add a new key for a new file.
+68f9d3a36c2866d054f41c29b600618642a4807dfb6bca7354d4879a36c9aa7c  kickstart/a1200-47.102-68f9d3a36c2866d054f41c29b600618642a4807dfb6bca7354d4879a36c9aa7c.rom  A1200.47.102.rom

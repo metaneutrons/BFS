@@ -66,9 +66,98 @@ snapshots, no unreachable inode left, and a clean `bfs check`. These two tests a
 exactly, never in the full suite on a fresh image. CI runs the script after the FUSE step that
 writes the images; locally it needs those images from a Linux host with FUSE.
 
+## The FS-UAE configuration
+
+`fsuae-config.sh` is the one place that defines the emulated machine: an A1200 with a 68040 and
+8 MiB of fast memory, full-speed floppies, no audio, a boot folder `System`, and the BFS volume as
+an image with the handler under test loaded from a file. `ci-test.sh` (CI and local), the trace
+scenarios and the real-use capture all source it and set only what differs: the ROM, the images,
+the window. The AROS configuration that `ci-test.sh` generates is byte-identical to the one it
+generated before the generator moved. The benchmark scripts (`bench-config.sh`, `run-bench.sh`)
+still write their own configurations for the PFS3 comparison, which this does not cover.
+
+## Trace scenarios
+
+`make trace-scenarios` runs eight scripted listings in FS-UAE against the handler built with
+`BFS_TRACE` and checks what the handler traced against hand-derived expectations
+(`trace-expectations.json`). It is a step of the CI job `integration-test`, on the AROS ROM and
+twice from scratch, so the gate also checks that the image and every trace come out the same.
+`docs/exall-trace.md` describes the trace, the classes and the scenarios.
+
+```bash
+make trace-scenarios                                        # AROS, one run
+make trace-scenarios TRACE_SCENARIO_ARGS="--repeat 2"       # twice, compare the hashes
+BFS_KICKSTART_ROM=/path/to/A1200.47.102.rom \
+  make trace-scenarios TRACE_SCENARIO_ARGS="--lane kickstart"
+python3 tools/exall_trace.py compare \
+  build/trace-scenarios/aros/results/run1 build/trace-scenarios/kickstart/results/run1 \
+  --labels aros kickstart                                   # classes must agree, packets may not
+```
+
+The image comes from `tools/bfs-trace-image.c`, which fills a new image through the core API with no
+clock and a fixed order; two builds give the same SHA-256. The scenarios are `BFS_TRACE_TEST` entries
+of `tools/bfs-test-cases.def`: they exist only in the guest built with `BFS_TRACE_SCENARIOS`, run only
+when a filter names them (or says `traces`) and need the trace handler, so the full suite never runs
+them. Results are in `build/trace-scenarios/<lane>/results/runN/`.
+
+## Licensed files
+
+No ROM, Workbench file or disk image is in this repository, and none is in a CI secret (a secret
+may hold 48 KB, a Kickstart is 512 KiB). Licensed binaries the tests may use live in a **private
+bucket** at Hetzner Object Storage (S3-compatible). The repository holds only a **hash** of each
+file, in `tools/amiga-assets.pins`; `tools/fetch-amiga-assets.sh` downloads a file and deletes it
+unless its SHA-256 is the pinned one.
+
+The access data comes from the environment and is never printed:
+
+| Variable | Meaning |
+| --- | --- |
+| `BFS_ASSETS_S3_ENDPOINT` | https URL of the endpoint, for example `https://fsn1.your-objectstorage.com` |
+| `BFS_ASSETS_S3_BUCKET` | the bucket name |
+| `BFS_ASSETS_S3_ACCESS_KEY_ID` | a key that may only read this bucket |
+| `BFS_ASSETS_S3_SECRET_ACCESS_KEY` | its secret |
+| `BFS_ASSETS_S3_REGION` | optional; the first label of the endpoint host by default (`fsn1`) |
+
+The same variables serve a local run: with them set, `tools/fetch-amiga-assets.sh
+build/amiga-assets` fetches what is pinned and a clean checkout can run the Kickstart lane.
+`BFS_AMIGA_ASSETS_DIR` (default `emulator-test/.assets`) stays the fallback for local copies.
+
+**Object keys.** The key carries the SHA-256, so a key names exactly one file:
+
+| File | Object key |
+| --- | --- |
+| `emulator-test/.assets/A1200.47.102.rom` | `kickstart/a1200-47.102-68f9d3a36c2866d054f41c29b600618642a4807dfb6bca7354d4879a36c9aa7c.rom` |
+| a Workbench 3.2 disk, `NAME.adf` | `workbench/NAME-<sha256 of the file>.adf`, with its line added to `tools/amiga-assets.pins` |
+
+**CI.** The job `kickstart-lane` (optional) runs the trace scenarios twice on the Kickstart and
+compares the classes and the packets with the AROS run. It runs on pushes to `main` and by hand, in the
+GitHub environment `amiga-assets`:
+
+1. Settings, Environments: create `amiga-assets`; limit *Deployment branches and tags* to `main`.
+2. Environment secrets: `BFS_ASSETS_S3_ACCESS_KEY_ID`, `BFS_ASSETS_S3_SECRET_ACCESS_KEY`.
+3. Environment variables: `BFS_ASSETS_S3_ENDPOINT`, `BFS_ASSETS_S3_BUCKET`, optionally
+   `BFS_ASSETS_S3_REGION` (each may be a secret instead).
+
+The ROM is downloaded to `$RUNNER_TEMP`, outside every path a step uploads, and deleted at the end of
+the job. `tools/check-no-licensed-files.sh` runs on every uploaded path and fails on a file with a
+pinned hash, a Kickstart image header or the size of a floppy image. Pull requests skip the
+job (the environment would refuse them), and the aggregate gate (`tools/check-ci-results.sh`) accepts that;
+a failed or cancelled lane still fails the gate.
+
+**Without the variables on `main`** the job says so (a notice and a line in its summary) and
+succeeds, because a missing bucket must not break a build that the AROS lane has already qualified.
+That would let the lane decay unnoticed, so once it has run green once, set the repository variable
+`BFS_ASSETS_REQUIRED` to `true`: from then on a missing configuration on `main` fails the job.
+
+The real-use capture of the plan's hit-rate measurement (`make exall-capture`) is local only; see
+`docs/exall-trace.md`.
+
 ## Kickstart Runs
 
-CI uses only the AROS ROM. The same suites run locally on a lawfully obtained
+The required CI gate uses only the AROS ROM; the optional lane above runs the trace scenarios on a
+Kickstart. `BFS_KICKSTART_ROM=/path/to/rom` also makes `ci-test.sh` boot that ROM with the same
+generator; a boot folder with only `bfs-test` and the handler is enough on Kickstart 3.2, as the
+trace scenarios show. The same suites also run locally on a lawfully obtained
 Kickstart ROM with Workbench commands from the asset directory below. The
 integration suite uses `ci-local.sh`; the compatibility, reset and baseline
 refusal checks take `--kickstart` and `--workbench`:
