@@ -9,7 +9,7 @@ changes. The letters of a pass are the classes under: stamps and same-kind
 scope, stamps and either-kind scope, packet counter and same-kind scope, packet
 counter and either-kind scope.
 """
-import importlib.util
+import importlib
 import io
 import json
 from pathlib import Path
@@ -17,10 +17,8 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location("exall_trace", ROOT / "tools/exall_trace.py")
-et = importlib.util.module_from_spec(SPEC)
-sys.modules["exall_trace"] = et
-SPEC.loader.exec_module(et)
+sys.path.insert(0, str(ROOT / "tools"))  # exall_trace imports its exall_trace_* siblings
+et = importlib.import_module("exall_trace")
 
 NO_MORE = et.ERROR_NO_MORE_ENTRIES
 FIXTURES = Path(__file__).parent / "exall-trace"
@@ -60,14 +58,13 @@ class Builder:
         self.changes += 1
         self.add("volume", packet=1007, repeat=1, post=(self.stamp,) * 7)
 
-    def call(self, kind, lock, directory, entries, start=False, done=False, pattern=False,
-             stamp_after=None):
+    def call(self, kind, lock, directory, entries, start=False, done=False, pattern=False):
+        """One ExAll or ExNext call; the stamps it records are those of the volume now."""
         flags = [name for name, on in (("start", start), ("done", done), ("pattern", pattern))
                  if on]
-        after = self.stamp if stamp_after is None else stamp_after
         self.add(kind, packet=1033 if kind == "exall" else 1018, lock=lock, dir=directory,
                  entries=entries, error=NO_MORE if done else 0, flags=flags,
-                 pre=(self.stamp,) * 7, post=(after,) * 7)
+                 pre=(self.stamp,) * 7, post=(self.stamp,) * 7)
 
     def exall(self, lock, directory, entries, calls=1, pattern=False):
         for index in range(calls):
@@ -173,7 +170,7 @@ class Cases(unittest.TestCase):
         lock, directory = b.lock(7), 7
         b.call("exall", lock, directory, 3, start=True)
         b.change_volume()
-        b.call("exall", lock, directory, 3, done=True, stamp_after=b.stamp)
+        b.call("exall", lock, directory, 3, done=True)
         b.exall(lock, directory, 6)  # the stamps differ from the record, but there is none
         got = passes(b.trace())
         self.assertEqual(got[0][3], "AAAA")
@@ -447,6 +444,15 @@ class TraceFormat(unittest.TestCase):
         for body in ("ev=bogus", "ev=exall bogus=1", "ev=exall flags=nope"):
             with self.assertRaises(et.TraceError):
                 et.parse_text("# bfs-exall-trace 1\n" + body + "\n")
+
+    def test_a_word_without_equals_names_its_line_instead_of_crashing(self):
+        text = "# bfs-exall-trace 1\nev=exall lock=1\nev=exall oops\n"
+        with self.assertRaisesRegex(et.TraceError, "line 3: not a key=value field: oops"):
+            et.parse_text(text)
+
+    def test_a_record_without_an_event_names_its_line(self):
+        with self.assertRaisesRegex(et.TraceError, "line 2"):
+            et.parse_text("# bfs-exall-trace 1\nlock=1\n")
 
 
 class Expectations(unittest.TestCase):

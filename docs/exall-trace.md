@@ -26,7 +26,8 @@ cannot be combined, because both wrap `HandlePacket`.
 | `src/amiga/trace.h` | record and answer layout, packet numbers, ring interface |
 | `src/amiga/trace.c` | the ring; plain C, no OS calls, tested on the host (`tests/test_trace_ring.c`) |
 | `src/amiga/handler.c` | the hooks, all under `#ifdef BFS_TRACE` |
-| `tools/exall_trace.py` | decoder, classifier, decision rule, cache simulation, expectation check |
+| `tools/exall_trace.py` | the command line (`decode`, `classify`, `check`, `compare`) and the one module that tests and scripts import |
+| `tools/exall_trace_format.py`, `_classify.py`, `_analysis.py`, `_report.py`, `_check.py` | the trace format with decoder and text form, the classes of every pass, the decision rule and the cache simulation, the report, the expectation check and the comparison of two runs |
 | `tools/bfs-trace-image.c` | fills the scenario image through the core API, no clock |
 | `tools/bfs-test.c` and `tools/bfs-test-cases.def` | the scenarios (`BFS_TRACE_TEST`), in the guest built with `BFS_TRACE_SCENARIOS` |
 | `emulator-test/trace-scenarios.sh` | runs them in FS-UAE and checks the traces |
