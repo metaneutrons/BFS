@@ -9,12 +9,13 @@
 #
 # The access data comes from the environment and is never printed:
 #   BFS_ASSETS_S3_ENDPOINT           https URL of the endpoint, for example
-#                                    https://fsn1.your-objectstorage.com
+#                                    https://<account id>.r2.cloudflarestorage.com
 #   BFS_ASSETS_S3_BUCKET             bucket name
 #   BFS_ASSETS_S3_ACCESS_KEY_ID      a key that may only read (GET) this bucket
 #   BFS_ASSETS_S3_SECRET_ACCESS_KEY
 #   BFS_ASSETS_S3_REGION             optional; default: the first label of the endpoint
-#                                    host (fsn1 for fsn1.your-objectstorage.com)
+#                                    host (fsn1 for fsn1.your-objectstorage.com); Cloudflare R2
+#                                    signs with the region auto, set it there
 # Exit codes: 0 done, 1 download or verification failed, 2 usage, 3 not configured.
 #
 # The transport is curl with --aws-sigv4 (curl 7.86 or newer). The integrity guard is

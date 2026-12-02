@@ -194,6 +194,7 @@ path is named.
 
 ```bash
 export BFS_WORKBENCH_ISO=/path/to/AmigaOS3.2CD.iso     # or BFS_WORKBENCH_ADF_DIR=/folder/with/adfs
+                                                         # or neither, with the asset bucket configured
 export BFS_KICKSTART_ROM=/path/to/A1200.47.102.rom      # default: emulator-test/.assets/A1200.47.102.rom
 make exall-capture                                       # opens the emulator window
 make exall-capture CAPTURE_ARGS=--selftest               # headless proof that the route works
@@ -203,6 +204,11 @@ Use the machine, then press Return in the terminal. Do not close the window firs
 machine before the capture program can drain the last records, and the session is then marked
 invalid. After Return the program drains for the last time, the emulator is stopped, and the trace
 is decoded and classified.
+
+With neither variable set and the asset bucket configured (`BFS_ASSETS_S3_*`, see
+`emulator-test/README.md`, "Licensed files"), the two disks are fetched from the bucket into
+`build/capture/assets` and checked against the hashes in `tools/amiga-assets.pins`; they are the
+files of the CD's `ADF/` folder, byte for byte.
 
 The Workbench comes from two disks, which the ISO route extracts from the CD image's `ADF/`
 folder: `Workbench3.2.adf`, unpacked with `xdftool` (amitools) into a folder, and from

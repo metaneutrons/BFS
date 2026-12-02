@@ -113,3 +113,15 @@ system folder had neither library on disk.
 - The Workbench ADFs of the AmigaOS 3.2 CD are not in the bucket. The capture reads them from
   `BFS_WORKBENCH_ISO` or `BFS_WORKBENCH_ADF_DIR`; pins for them can be added to
   `tools/amiga-assets.pins` when they are uploaded.
+
+## Update, 2 December 2026
+
+- The bucket is Cloudflare R2, not Hetzner Object Storage; the statements about Hetzner above
+  are superseded. The environment `amiga-assets` exists with its variables and secrets, and the
+  Kickstart ROM and the two Workbench disks are uploaded. The uploader read the disks back and
+  checked them by SHA-256; I did not repeat that against the bucket.
+- I checked the pins of the two disks against the CD image `AmigaOS3.2CD.iso`: `ADF/Workbench3.2.adf`
+  and `ADF/Install3.2.adf` have the pinned SHA-256 and 901,120 bytes each. They are in
+  `tools/amiga-assets.pins`, and `make exall-capture` fetches them when no ISO or folder is named.
+- Not checked: a download from R2 itself. `tools/fetch-amiga-assets.sh` was run against a
+  stand-in on localhost only, and I have no access values.

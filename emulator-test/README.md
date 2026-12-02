@@ -104,7 +104,7 @@ them. Results are in `build/trace-scenarios/<lane>/results/runN/`.
 
 No ROM, Workbench file or disk image is in this repository, and none is in a CI secret (a secret
 may hold 48 KB, a Kickstart is 512 KiB). Licensed binaries the tests may use live in a **private
-bucket** at Hetzner Object Storage (S3-compatible). The repository holds only a **hash** of each
+bucket** (S3-compatible, Cloudflare R2). The repository holds only a **hash** of each
 file, in `tools/amiga-assets.pins`; `tools/fetch-amiga-assets.sh` downloads a file and deletes it
 unless its SHA-256 is the pinned one.
 
@@ -112,11 +112,11 @@ The access data comes from the environment and is never printed:
 
 | Variable | Meaning |
 | --- | --- |
-| `BFS_ASSETS_S3_ENDPOINT` | https URL of the endpoint, for example `https://fsn1.your-objectstorage.com` |
+| `BFS_ASSETS_S3_ENDPOINT` | https URL of the endpoint, for R2 `https://<account id>.r2.cloudflarestorage.com` |
 | `BFS_ASSETS_S3_BUCKET` | the bucket name |
 | `BFS_ASSETS_S3_ACCESS_KEY_ID` | a key that may only read this bucket |
 | `BFS_ASSETS_S3_SECRET_ACCESS_KEY` | its secret |
-| `BFS_ASSETS_S3_REGION` | optional; the first label of the endpoint host by default (`fsn1`) |
+| `BFS_ASSETS_S3_REGION` | optional; the first label of the endpoint host by default. R2 signs with the region `auto`, so set it there: the first label of an R2 endpoint is the account id |
 
 The same variables serve a local run: with them set, `tools/fetch-amiga-assets.sh
 build/amiga-assets` fetches what is pinned and a clean checkout can run the Kickstart lane.
@@ -127,7 +127,10 @@ build/amiga-assets` fetches what is pinned and a clean checkout can run the Kick
 | File | Object key |
 | --- | --- |
 | `emulator-test/.assets/A1200.47.102.rom` | `kickstart/a1200-47.102-68f9d3a36c2866d054f41c29b600618642a4807dfb6bca7354d4879a36c9aa7c.rom` |
-| a Workbench 3.2 disk, `NAME.adf` | `workbench/NAME-<sha256 of the file>.adf`, with its line added to `tools/amiga-assets.pins` |
+| `Workbench3.2.adf` (`ADF/` of the AmigaOS 3.2 CD) | `workbench/Workbench3.2-e44651f4805bc6e6f227048ba8cc55f152d96895316477f892a3603764d6e3e5.adf` |
+| `Install3.2.adf` (`ADF/` of the same CD) | `workbench/Install3.2-db9ee2f510fcd6108e41c976117f7538a7900ebdee535e4dfc4cb05e5413f40e.adf` |
+
+Another disk goes to `workbench/NAME-<sha256 of the file>.adf`, with its line added to `tools/amiga-assets.pins`.
 
 **CI.** The job `kickstart-lane` (optional) runs the trace scenarios twice on the Kickstart and
 compares the classes and the packets with the AROS run. It runs on pushes to `main` and by hand, in the
@@ -150,8 +153,10 @@ That would let the lane decay unnoticed, so once it has run green once, set the 
 `BFS_ASSETS_REQUIRED` to `true`: from then on a missing configuration on `main` fails the job.
 
 The real-use capture of the plan's hit-rate measurement (`make exall-capture`) is local only and needs
-the Workbench disks and `xdftool`; see
-`docs/exall-trace.md`.
+the Workbench disks and `xdftool`; see `docs/exall-trace.md`. The two disks come from
+`BFS_WORKBENCH_ISO` or `BFS_WORKBENCH_ADF_DIR` if one is set, else from the bucket (into
+`build/capture/assets`, where the script deletes a disk that does not have its pinned hash). The CI
+job never fetches them: it names the ROM only.
 
 ## Kickstart Runs
 

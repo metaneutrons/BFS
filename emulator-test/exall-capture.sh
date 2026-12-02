@@ -17,6 +17,10 @@
 #   BFS_WORKBENCH_ADF_DIR   a folder with Workbench3.2.adf and Install3.2.adf
 #   BFS_WORKBENCH_ISO       or a CD image that holds ADF/Workbench3.2.adf and ADF/Install3.2.adf
 #                           (the AmigaOS 3.2 CD)
+#                           With neither, and the asset bucket configured (BFS_ASSETS_S3_*, see
+#                           emulator-test/README.md, "Licensed files"), both disks are fetched
+#                           from the bucket and checked against the hashes of
+#                           tools/amiga-assets.pins.
 #   xdftool                 from amitools, to unpack the disk (pip install amitools)
 # Optional:
 #   BFS_CAPTURE_IMAGE       a BFS image to use; it is copied, the original is never touched.
@@ -90,10 +94,16 @@ elif [[ -n "${BFS_WORKBENCH_ISO:-}" ]]; then
     bsdtar -xf "$BFS_WORKBENCH_ISO" -C "$root/adf" ADF/Workbench3.2.adf ADF/Install3.2.adf
     adf=$root/adf/ADF/Workbench3.2.adf
     install_adf=$root/adf/ADF/Install3.2.adf
+elif "$project_dir/tools/fetch-amiga-assets.sh" --check >/dev/null 2>&1; then
+    # Nothing named, the bucket is configured: the script deletes a file whose SHA-256 is not the pinned one.
+    "$project_dir/tools/fetch-amiga-assets.sh" "$root/assets" Workbench3.2.adf Install3.2.adf
+    adf=$root/assets/Workbench3.2.adf
+    install_adf=$root/assets/Install3.2.adf
 else
     printf 'ERROR: name the Workbench disks: BFS_WORKBENCH_ADF_DIR (a folder with Workbench3.2.adf and\n' >&2
     printf '       Install3.2.adf) or BFS_WORKBENCH_ISO (a CD image with ADF/Workbench3.2.adf and\n' >&2
-    printf '       ADF/Install3.2.adf). No folder is searched.\n' >&2
+    printf '       ADF/Install3.2.adf), or configure the asset bucket (BFS_ASSETS_S3_*). No folder\n' >&2
+    printf '       is searched.\n' >&2
     exit 2
 fi
 for file in "$adf" "$install_adf"; do
