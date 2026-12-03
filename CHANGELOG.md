@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/metaneutrons/BFS/compare/v0.3.0...v0.3.1) (2026-12-03)
+
+
+### Features
+
+* **amiga:** event trace, host classifier and CI scenarios for the ExAll hit-rate measurement ([#117](https://github.com/metaneutrons/BFS/issues/117)) ([aabb221](https://github.com/metaneutrons/BFS/commit/aabb221271fb09aba85ad8acc94f7227c9dbb6d0))
+
 ## [0.3.0](https://github.com/metaneutrons/BFS/compare/v0.2.1...v0.3.0) (2026-10-12)
 
 
