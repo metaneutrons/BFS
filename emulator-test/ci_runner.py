@@ -24,12 +24,14 @@ def test_inventory(path, filter_name=""):
     for line in path.read_text(encoding="ascii").splitlines():
         if line == "/* SPDX-License-Identifier: MPL-2.0 */":
             continue
-        match = re.fullmatch(r"BFS_(TEST|IMAGE_TEST)\(([a-z0-9_]+), (test_[a-z0-9_]+)\)", line)
+        match = re.fullmatch(r"BFS_(TEST|IMAGE_TEST|TRACE_TEST)\(([a-z0-9_]+), (test_[a-z0-9_]+)\)", line)
         if not match:
             raise ValueError("invalid guest test inventory")
-        # An image test needs a prepared image and runs only when named exactly.
-        if match[1] == "IMAGE_TEST":
-            selected = match[2] in filters
+        # An image test needs a prepared image, a trace scenario one made by
+        # tools/bfs-trace-image.c and the trace handler. Both run only when named exactly.
+        if match[1] in ("IMAGE_TEST", "TRACE_TEST"):
+            # The term "traces" selects every trace scenario.
+            selected = match[2] in filters or (match[1] == "TRACE_TEST" and "traces" in filters)
         else:
             selected = any(token in match[2] for token in filters)
         if selected:

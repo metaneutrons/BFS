@@ -52,6 +52,12 @@
 #include "write_probe.h"
 #endif
 #endif
+#ifdef BFS_TRACE
+#include "trace.h"
+#ifdef BFS_PERF_PROBE
+#error "BFS_TRACE and BFS_PERF_PROBE both wrap HandlePacket and cannot be combined"
+#endif
+#endif
 
 /* ── Packet number constants ────────────────────────────────── */
 /* Only define if not already provided by NDK headers */
@@ -172,6 +178,9 @@ struct bfs_handler {
     uint32_t next_snapshot_pin;
     uint32_t open_file_count;
     uint32_t lock_count;
+#ifdef BFS_TRACE
+    struct bfs_trace_state *trace; /* allocated by the first event */
+#endif
     bool notify_pending;
     bool should_exit;
     bool media_changed;
@@ -234,6 +243,9 @@ typedef struct {
     uint32_t type; /* BFS_INODE_FILE or BFS_INODE_DIR */
     uint32_t parent_ino;
     bfs_scan_cursor_t *cursor; /* allocated by the first enumeration */
+#ifdef BFS_TRACE
+    uint32_t trace_id; /* the lock's number in the trace, never reused */
+#endif
 } bfs_lock_t;
 
 typedef struct bfs_open_file {
@@ -754,6 +766,10 @@ static void ApplyNameLimit(struct bfs_handler *h)
     (void)bfs_fs_set_name_limit(&h->fs, h->long_names ? BFS_NAME_MAX : BFS_SHORT_NAME_MAX);
 }
 
+#ifdef BFS_TRACE
+static void TraceRemount(struct bfs_handler *h);
+#endif
+
 static bool TryRemountMedia(struct bfs_handler *h)
 {
     /* A snapshot root is immutable and is selected by the startup record.
@@ -761,6 +777,9 @@ static bool TryRemountMedia(struct bfs_handler *h)
     if (h->snapshot_startup) return false;
     if (HandlerIsInUse(h)) return false;
 
+#ifdef BFS_TRACE
+    TraceRemount(h);
+#endif
     RemoveVolumeNode(h);
     bfs_cache_destroy(&h->cache);
 
@@ -822,6 +841,199 @@ static bool SnapshotRejectsPacket(LONG type)
     }
 }
 
+#ifdef BFS_TRACE
+/* ── Event trace ────────────────────────────────────────────── */
+/* What the hooks record is described in trace.h and docs/exall-trace.md. The
+ * handler decides nothing here: it writes events and the host classifies. */
+
+static bool LockIsOwned(const struct bfs_handler *h, const bfs_lock_t *lock);
+
+struct bfs_trace_state {
+    bfs_trace_ring_t ring;
+    uint32_t next_lock_id;
+    uint32_t changes;       /* packets that can change the volume, as in the bound */
+    LONG packet;            /* dp_Type of the packet being handled */
+    uint32_t packet_lock;   /* number of the lock that packet names, 0 if none */
+    bool volume_pending;    /* the packet being handled can change the volume */
+    bool call_active;       /* an ExAll or ExNext call is between begin and reply */
+    uint16_t call_event;
+    uint16_t call_flags;
+    uint32_t call_lock;
+    uint32_t call_dir;
+    uint32_t call_pre[BFS_TRACE_STAMP_WORDS];
+    const struct ExAllControl *call_eac;
+    bfs_trace_record_t storage[BFS_TRACE_CAPACITY];
+};
+
+/* The packets that can change the volume, as in the result cache bound: the
+ * ones a snapshot refuses, a close, a media change and the 64-bit resize. */
+static bool PacketMayChangeVolume(LONG type)
+{
+    if (SnapshotRejectsPacket(type)) return true;
+    switch (type) {
+    case ACTION_END:
+    case ACTION_INHIBIT:
+    case ACTION_DIE:
+    case BFS_ACTION_CHANGE_FILE_SIZE64:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static struct bfs_trace_state *TraceGet(struct bfs_handler *h)
+{
+    if (!h->trace) {
+        h->trace = (struct bfs_trace_state *)AllocVec(sizeof(*h->trace), MEMF_ANY | MEMF_CLEAR);
+        if (h->trace) bfs_trace_ring_init(&h->trace->ring, h->trace->storage, BFS_TRACE_CAPACITY);
+    }
+    return h->trace;
+}
+
+static void TraceStamp(const struct bfs_handler *h, uint32_t out[BFS_TRACE_STAMP_WORDS])
+{
+    out[0] = h->fs.dir_tree.tree.root;
+    out[1] = h->fs.dir_tree.tree.generation;
+    out[2] = (uint32_t)(h->fs.recovery_generation >> 32);
+    out[3] = (uint32_t)h->fs.recovery_generation;
+    out[4] = h->fs.inode_tree.root;
+    out[5] = h->fs.inode_tree.generation;
+    out[6] = bfs_inode_pending_version(&h->fs.inode_tree);
+}
+
+/* Before the packet is handled: remember it and raise the volume counter. */
+static void TraceBefore(struct bfs_handler *h, const struct DosPacket *pkt)
+{
+    struct bfs_trace_state *t = TraceGet(h);
+    if (!t) return;
+    t->packet = pkt->dp_Type;
+    t->packet_lock = 0;
+    switch (pkt->dp_Type) {
+    case ACTION_LOCATE_OBJECT:
+    case ACTION_COPY_DIR:
+    case ACTION_PARENT:
+    case ACTION_CREATE_DIR: {
+        const bfs_lock_t *named = (const bfs_lock_t *)BADDR(pkt->dp_Arg1);
+        if (named && LockIsOwned(h, named)) t->packet_lock = named->trace_id;
+        break;
+    }
+    default:
+        break;
+    }
+    t->volume_pending = PacketMayChangeVolume(pkt->dp_Type);
+    if (t->volume_pending) t->changes++;
+}
+
+/* After the packet: a packet that can change the volume leaves one record,
+ * merged with the previous one while the same packet repeats, so a long copy
+ * does not fill the ring with writes. The packet may be gone by now. */
+static void TraceAfter(struct bfs_handler *h)
+{
+    struct bfs_trace_state *t = h->trace;
+    if (!t || !t->volume_pending) return;
+    t->volume_pending = false;
+    bfs_trace_record_t *r = bfs_trace_ring_latest_unread(&t->ring);
+    if (r && r->event == BFS_TRACE_EV_VOLUME && r->packet == t->packet) {
+        r->repeat++;
+    } else {
+        r = bfs_trace_ring_append(&t->ring);
+        r->event = BFS_TRACE_EV_VOLUME;
+        r->packet = t->packet;
+        r->repeat = 1;
+    }
+    r->changes = t->changes;
+    TraceStamp(h, r->post);
+}
+
+static void TraceRemount(struct bfs_handler *h)
+{
+    struct bfs_trace_state *t = TraceGet(h);
+    if (!t) return;
+    t->changes++;
+    bfs_trace_record_t *r = bfs_trace_ring_append(&t->ring);
+    r->event = BFS_TRACE_EV_REMOUNT;
+    r->changes = t->changes;
+}
+
+static void TraceLockNew(struct bfs_handler *h, bfs_lock_t *lock)
+{
+    struct bfs_trace_state *t = TraceGet(h);
+    if (!t) return;
+    lock->trace_id = ++t->next_lock_id;
+    bfs_trace_record_t *r = bfs_trace_ring_append(&t->ring);
+    r->event = BFS_TRACE_EV_LOCK_NEW;
+    r->flags = (uint16_t)((lock->type == BFS_INODE_DIR ? BFS_TRACE_LOCK_DIR : 0) |
+                          (lock->fl.fl_Access == EXCLUSIVE_LOCK ? BFS_TRACE_LOCK_EXCLUSIVE : 0));
+    r->packet = t->packet;
+    r->lock = lock->trace_id;
+    r->lock2 = t->packet_lock;
+    r->dir = lock->ino;
+    r->changes = t->changes;
+}
+
+static void TraceLockFree(struct bfs_handler *h, const bfs_lock_t *lock)
+{
+    struct bfs_trace_state *t = h->trace;
+    if (!t || !lock->trace_id) return;
+    bfs_trace_record_t *r = bfs_trace_ring_append(&t->ring);
+    r->event = BFS_TRACE_EV_LOCK_FREE;
+    r->flags = lock->type == BFS_INODE_DIR ? BFS_TRACE_LOCK_DIR : 0;
+    r->packet = t->packet;
+    r->lock = lock->trace_id;
+    r->dir = lock->ino;
+    r->changes = t->changes;
+}
+
+/* An ExAll or ExNext call on a directory lock begins. */
+static void TraceCallBegin(struct bfs_handler *h, const bfs_lock_t *lock, uint16_t event,
+                           bool start, bool pattern, const struct ExAllControl *eac)
+{
+    struct bfs_trace_state *t = TraceGet(h);
+    if (!t || lock->type != BFS_INODE_DIR) return;
+    t->call_active = true;
+    t->call_event = event;
+    t->call_flags = (uint16_t)((start ? BFS_TRACE_CALL_START : 0) |
+                               (pattern ? BFS_TRACE_CALL_PATTERN : 0));
+    t->call_lock = lock->trace_id;
+    t->call_dir = lock->ino;
+    t->call_eac = eac;
+    TraceStamp(h, t->call_pre);
+}
+
+/* The reply of the packet is about to go out. */
+static void TraceCallEnd(struct bfs_handler *h, LONG res1, LONG res2)
+{
+    struct bfs_trace_state *t = h->trace;
+    if (!t || !t->call_active) return;
+    t->call_active = false;
+    bfs_trace_record_t *r = bfs_trace_ring_append(&t->ring);
+    r->event = t->call_event;
+    r->flags = t->call_flags;
+    if (res2 == ERROR_NO_MORE_ENTRIES) r->flags |= BFS_TRACE_CALL_DONE;
+    r->packet = t->packet;
+    r->lock = t->call_lock;
+    r->dir = t->call_dir;
+    r->entries = t->call_eac ? (uint32_t)t->call_eac->eac_Entries
+                             : (res1 == DOSTRUE && res2 == 0 ? 1u : 0u);
+    r->error = res2;
+    r->changes = t->changes;
+    for (uint32_t i = 0; i < BFS_TRACE_STAMP_WORDS; i++) r->pre[i] = t->call_pre[i];
+    TraceStamp(h, r->post);
+}
+
+static void TraceExAllEnd(struct bfs_handler *h, const bfs_lock_t *lock)
+{
+    struct bfs_trace_state *t = TraceGet(h);
+    if (!t || !lock || !LockIsOwned(h, lock) || lock->type != BFS_INODE_DIR) return;
+    bfs_trace_record_t *r = bfs_trace_ring_append(&t->ring);
+    r->event = BFS_TRACE_EV_EXALL_END;
+    r->packet = t->packet;
+    r->lock = lock->trace_id;
+    r->dir = lock->ino;
+    r->changes = t->changes;
+}
+#endif
+
 /* ── Lock helpers ──────────────────────────────────────────── */
 
 static void AttachLock(struct bfs_handler *h, bfs_lock_t *lock, uint32_t ino,
@@ -839,6 +1051,9 @@ static void AttachLock(struct bfs_handler *h, bfs_lock_t *lock, uint32_t ino,
         h->volnode->dol_misc.dol_volume.dol_LockList = MKBADDR(lock);
     }
     h->lock_count++;
+#ifdef BFS_TRACE
+    TraceLockNew(h, lock);
+#endif
 }
 
 static bool InodeAccessConflicts(const struct bfs_handler *h, uint32_t ino,
@@ -902,6 +1117,9 @@ static bool FreeLock(struct bfs_handler *h, bfs_lock_t *lock)
         bfs_lock_t *current = (bfs_lock_t *)BADDR(*link);
         if (current == lock) {
             *link = current->fl.fl_Link;
+#ifdef BFS_TRACE
+            TraceLockFree(h, current);
+#endif
             DisposeLock(current);
             if (h->lock_count > 0) h->lock_count--;
             return true;
@@ -2288,7 +2506,7 @@ static LONG ComposeSoftLinkPath(struct bfs_handler *h, uint32_t ino,
     return (LONG)total;
 }
 
-#ifdef BFS_PERF_PROBE
+#if defined(BFS_PERF_PROBE) || defined(BFS_TRACE)
 static void HandlePacketWork(struct DosPacket *pkt, struct bfs_handler *h)
 #else
 static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
@@ -2382,6 +2600,32 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         break;
     }
 #endif
+#endif
+
+#ifdef BFS_TRACE
+    case BFS_ACTION_TRACE_READ: {
+        void *buffer = (void *)pkt->dp_Arg1;
+        if (!buffer) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
+        struct bfs_trace_state *t = TraceGet(h);
+        if (!t) { res2 = ERROR_NO_FREE_STORE; break; }
+        if (pkt->dp_Arg2 < 0 ||
+            !bfs_trace_ring_drain(&t->ring, buffer, (uint32_t)pkt->dp_Arg2)) {
+            res2 = ERROR_BAD_NUMBER;
+            break;
+        }
+        res1 = DOSTRUE;
+        res2 = 0;
+        break;
+    }
+
+    case BFS_ACTION_TRACE_RESET: {
+        struct bfs_trace_state *t = TraceGet(h);
+        if (!t) { res2 = ERROR_NO_FREE_STORE; break; }
+        bfs_trace_ring_reset(&t->ring);
+        res1 = DOSTRUE;
+        res2 = 0;
+        break;
+    }
 #endif
 
     case BFS_ACTION_SNAPSHOT_CAPABILITY: {
@@ -2922,6 +3166,9 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
 #else
         uint32_t position = (uint32_t)fib->fib_DiskKey;
 #endif
+#ifdef BFS_TRACE
+        TraceCallBegin(h, lk, BFS_TRACE_EV_EXNEXT, position == 0, false, NULL);
+#endif
         exam_next_ctx_t ctx;
         ctx.seen = 0;
         ctx.name_out = namebuf;
@@ -3263,6 +3510,10 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
             res2 = ERROR_BAD_NUMBER; break;
         }
 
+#ifdef BFS_TRACE
+        TraceCallBegin(h, lk, BFS_TRACE_EV_EXALL, (uint32_t)eac->eac_LastKey == 0,
+                       eac->eac_MatchString != NULL, eac);
+#endif
         eac->eac_Entries = 0;
         exall_optimized_ctx_t ectx = {
             .h = h, .eac = eac, .buffer = buffer, .pos = buffer,
@@ -3300,6 +3551,9 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
     }
 
     case ACTION_EXAMINE_ALL_END:
+#ifdef BFS_TRACE
+        TraceExAllEnd(h, (const bfs_lock_t *)BADDR(pkt->dp_Arg1));
+#endif
         res1 = DOSTRUE; res2 = 0;
         break;
 
@@ -4005,6 +4259,9 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
     }
 
 reply:
+#ifdef BFS_TRACE
+    TraceCallEnd(h, (LONG)res1, (LONG)res2);
+#endif
     pkt->dp_Res1 = res1;
     pkt->dp_Res2 = res2;
     ReplyPacket(pkt, h);
@@ -4052,6 +4309,18 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
     uint64_t ticks = bfs_perf_probe_elapsed(&started);
     bfs_perf_probe_cpu_scope_record(BFS_PERF_CPU_SCOPE_PACKET, ticks);
     bfs_perf_probe_cpu_scope_record(packet_scope, ticks);
+}
+#endif
+
+#ifdef BFS_TRACE
+/* The trace packets are read-only and leave no record and no count. Nothing
+ * after HandlePacketWork may touch the packet: its client may be running. */
+static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
+{
+    bool traced = pkt->dp_Type != BFS_ACTION_TRACE_READ && pkt->dp_Type != BFS_ACTION_TRACE_RESET;
+    if (traced) TraceBefore(h, pkt);
+    HandlePacketWork(pkt, h);
+    if (traced) TraceAfter(h);
 }
 #endif
 
@@ -4341,6 +4610,9 @@ void EntryPoint(void)
     } else {
         RemoveVolumeNode(h);
     }
+#ifdef BFS_TRACE
+    if (h->trace) FreeVec(h->trace);
+#endif
     bfs_cache_destroy(&h->cache);
     bfs_amiga_bio_release((amiga_bio_t *)(h + 1));
 #ifdef BFS_PERF_PROBE

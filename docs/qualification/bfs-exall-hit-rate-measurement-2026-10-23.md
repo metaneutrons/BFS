@@ -1,5 +1,13 @@
 # BFS ExAll hit-rate measurement
 
+> **Superseded on 1 December 2026.** The counter in the handler, the usage kit
+> (`run-guest.sh`, `attach-to-config.sh`, the kit's instructions and the volume it built
+> through an emulator run) are no longer in use. The measurement now runs on a recorded
+> event trace that the host classifies, with scenarios in CI and a local capture:
+> see [the event trace](../exall-trace.md). The plan's definitions, decision rule and
+> thresholds are unchanged. This report and its evidence directory stay as the record
+> of the first kit and of what was found while building it.
+
 The bound and its repeat show what a result cache gains when it hits, not how
 often it would hit. Fabian chose to measure that before anyone builds the
 cache: a debug build of the handler counts, while someone uses a BFS volume in

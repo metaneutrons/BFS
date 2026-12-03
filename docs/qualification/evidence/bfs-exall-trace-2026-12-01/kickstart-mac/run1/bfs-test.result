@@ -1,0 +1,20 @@
+# BFS Test Log
+# PROFILE	full
+# STATUS	NAME	[DETAIL]
+# RUN	trace13_60
+PASS	trace13_60
+# RUN	tracedeep_61
+PASS	tracedeep_61
+# RUN	traceflat_62
+PASS	traceflat_62
+# RUN	tracemod_63
+PASS	tracemod_63
+# RUN	traceread_64
+PASS	traceread_64
+# RUN	tracepat_65
+PASS	tracepat_65
+# RUN	traceabort_66
+PASS	traceabort_66
+# RUN	tracemix_67
+PASS	tracemix_67
+# SUMMARY	8	8	0

@@ -1,0 +1,24 @@
+Release builds with and without the trace
+=========================================
+`make release` builds five handlers (68020 to 68080), `bfs` and `bfs-test`. It was run on a clean
+checkout of origin/main (ba3bc5a3, the merge of #111) and on the branch (a3b56c65), both on the
+same machine with the same compiler. The trace is compiled only under BFS_TRACE and the trace
+scenarios only under BFS_TRACE_SCENARIOS; neither is set by `make release`.
+
+file             SHA-256 (main and branch are the same)
+bfshandler.020   49449e724a4aad0f9993288e6f45789d0a2f9de1dfda514d041d052baab25724
+bfshandler.030   dbbcfa305007e008ee0f510276b018ee10cdf375ac8cdc006a843564bf2e5dcd
+bfshandler.040   e2e274bbd604dce11b2fcbcb631f0c13322034408018be72d2f6d55c99987212
+bfshandler.060   694df36a55db937b79f59b19b156b88aff433f2e14bd960d314800b509d024a3
+bfshandler.080   cde2b4944b2a9632db32e1a5367230cc53fa07f880be12e7483d2dd9dd3124e5
+bfs              d89fb7f572c4d13ecf23705fde5d616b48a7c01cc3439bd7d93f8d465605908d
+bfs-test         b33d5207142b2d636fd821d81ab737ae21e6b358a2ba6376d1d35af52e5a2d75
+
+All seven are byte-identical between main and the branch. The 68040 handler is the pinned
+e2e274bb... of the published v0.3.0 and of the bound's reference handler: origin/main has not
+moved the handler since.
+
+The trace handler and the scenario guest, as built by `make amiga-trace-handler
+amiga-trace-guest` (the binaries all runs below used):
+4953dc9075f595bda7231465cacc9c9f1899e093a32d75f7af6193a235ad0161  bfshandler-trace
+e2637caec915290710fb0af7f19d84bde6822628430d3e8b00a900ec237befba  bfs-test-trace

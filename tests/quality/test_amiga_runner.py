@@ -107,6 +107,19 @@ class AmigaRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "empty"):
             RUNNER.test_inventory(ROOT / "tools/bfs-test-cases.def", "linux")
 
+    def test_trace_scenarios_run_only_when_named_exactly(self):
+        cases = ROOT / "tools/bfs-test-cases.def"
+        full = RUNNER.test_inventory(cases)
+        scenarios = [name for name in RUNNER.test_inventory(cases, "trace13_60+tracedeep_61")]
+        self.assertEqual(scenarios, ["trace13_60", "tracedeep_61"])
+        for name in scenarios:
+            self.assertNotIn(name, full)
+        with self.assertRaisesRegex(ValueError, "empty"):
+            RUNNER.test_inventory(cases, "trace13")
+        everything = RUNNER.test_inventory(cases, "traces")
+        self.assertEqual(len(everything), 8)
+        self.assertTrue(all(name.startswith("trace") for name in everything))
+
     def test_child_completion(self):
         script = (f"from pathlib import Path; import time; "
                   f"Path({str(self.result)!r}).write_text({self.valid!r}); "

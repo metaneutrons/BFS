@@ -25,6 +25,9 @@
 #include "../include/bfs_dos_name.h"
 #include "snapshot_protocol.h"
 #include "commit_protocol.h"
+#ifdef BFS_TRACE_SCENARIOS
+#include "../src/amiga/trace.h"
+#endif
 
 /* Native AROS passes pointer-sized packet arguments and NUL-terminated BSTRs
  * (AROS_FAST_BSTR); its 64-bit file calls live in dos64.library. */
@@ -2510,6 +2513,449 @@ static void test_linux_image_reap(void)
     if (step) fail(T, step); else pass(T);
 }
 
+#ifdef BFS_TRACE_SCENARIOS
+/* ── Trace scenarios ───────────────────────────────────────── */
+/* Scripted listings of the image that tools/bfs-trace-image.c makes, run
+ * against the handler built with BFS_TRACE (make amiga-trace-handler). Each
+ * scenario empties the trace, lists directories in a fixed order, changes the
+ * volume in between and writes the trace to SYS:trace-NAME.bin. The classes
+ * that follow from the plan's definitions are checked on the host against
+ * emulator-test/trace-expectations.json by emulator-test/trace-scenarios.sh;
+ * this guest checks only that every pass returned the entries it should, so
+ * that a wrong expectation cannot hide behind a wrong listing. The volume is
+ * flushed after every change, so that the delayed commit cannot move the
+ * stamps of the trees between two passes. */
+
+#define TRACE_EXALL_BYTES 4096
+#define TRACE_SMALL_BYTES 200
+#define TRACE_CHUNK_RECORDS 64
+
+static ULONG trace_chunk[(BFS_TRACE_HEADER_BYTES + TRACE_CHUNK_RECORDS * BFS_TRACE_RECORD_BYTES) /
+                         sizeof(ULONG)];
+static ULONG trace_exall_buffer[TRACE_EXALL_BYTES / sizeof(ULONG)] EXALL_BUFFER;
+/* The parsed match pattern: the control object keeps its address for the whole pass. */
+static char trace_pattern_buffer[48];
+static const char *trace_failure;
+
+static void trace_note(const char *what)
+{
+    if (!trace_failure) trace_failure = what;
+}
+
+static BOOL trace_reset(void)
+{
+    struct MsgPort *port = DeviceProc(vol);
+    trace_failure = NULL;
+    return port && DoPkt(port, BFS_ACTION_TRACE_RESET, 0, 0, 0, 0, 0) == DOSTRUE;
+}
+
+/* Write everything the handler holds to SYS:trace-NAME.bin, answer by answer. The
+ * file always holds at least one answer, which tells the host where the handler's
+ * sequence stands. Release every lock on the volume before this. */
+static BOOL trace_save(const char *name)
+{
+    char path[64] = "SYS:trace-";
+    int length = tool_strlen(path);
+    struct MsgPort *port = DeviceProc(vol);
+    BOOL ok = port != NULL;
+    if (tool_strlen(name) + 5 >= (int)sizeof(path) - length) return FALSE;
+    tool_memcpy(path + length, name, tool_strlen(name));
+    tool_memcpy(path + length + tool_strlen(name), ".bin", 5);
+    BPTR file = ok ? Open(path, MODE_NEWFILE) : 0;
+    if (!file) return FALSE;
+    for (;;) {
+        if (DoPkt(port, BFS_ACTION_TRACE_READ, TEST_PTR(trace_chunk), sizeof(trace_chunk), 0, 0, 0) !=
+            DOSTRUE) {
+            ok = FALSE;
+            break;
+        }
+        const bfs_trace_header_t *header = (const bfs_trace_header_t *)trace_chunk;
+        LONG bytes = (LONG)(BFS_TRACE_HEADER_BYTES + header->count * BFS_TRACE_RECORD_BYTES);
+        if (Write(file, trace_chunk, bytes) != bytes) {
+            ok = FALSE;
+            break;
+        }
+        if (header->pending == 0) break;
+    }
+    if (!Close(file)) ok = FALSE;
+    return ok;
+}
+
+static BPTR trace_lock(const char *rel)
+{
+    const char *path = vpath(rel);
+    BPTR lock = path ? Lock(path, SHARED_LOCK) : 0;
+    if (!lock) trace_note("lock");
+    return lock;
+}
+
+/* One ExAll pass. buffer_bytes: how much of the buffer the calls may fill (a
+ * small one makes several calls). pattern may be NULL. If calls_before_end is
+ * not 0 the pass stops after that many calls; with end set it also says so with
+ * ExAllEnd, as a client that is done with a listing does. */
+static ULONG trace_exall(BPTR lock, ULONG buffer_bytes, const char *pattern, ULONG calls_before_end,
+                         BOOL end, BOOL *complete)
+{
+    ULONG entries = 0, calls = 0;
+    struct ExAllControl *control = AllocDosObject(DOS_EXALLCONTROL, NULL);
+    BOOL more = TRUE;
+    if (complete) *complete = FALSE;
+    if (!control) {
+        trace_note("allocation");
+        return 0;
+    }
+    control->eac_LastKey = 0;
+    if (pattern) {
+        if (ParsePatternNoCase((STRPTR)pattern, (STRPTR)trace_pattern_buffer,
+                               sizeof(trace_pattern_buffer)) < 0) {
+            trace_note("pattern");
+            FreeDosObject(DOS_EXALLCONTROL, control);
+            return 0;
+        }
+        control->eac_MatchString = (STRPTR)trace_pattern_buffer;
+    }
+    while (more) {
+        more = ExAll(lock, (struct ExAllData *)trace_exall_buffer, (LONG)buffer_bytes, ED_COMMENT,
+                     control);
+        calls++;
+        if (!more && IoErr() != ERROR_NO_MORE_ENTRIES) {
+            trace_note("ExAll error");
+            break;
+        }
+        entries += control->eac_Entries;
+        if (!more) {
+            if (complete) *complete = TRUE;
+            break;
+        }
+        if (calls_before_end && calls >= calls_before_end) break;
+    }
+    if (more && end)
+        ExAllEnd(lock, (struct ExAllData *)trace_exall_buffer, (LONG)buffer_bytes, ED_COMMENT, control);
+    FreeDosObject(DOS_EXALLCONTROL, control);
+    return entries;
+}
+
+/* A pass of its own with the control object kept, so that a scenario can continue it. */
+typedef struct {
+    struct ExAllControl *control;
+    ULONG entries;
+    BOOL done;
+} trace_open_pass_t;
+
+static BOOL trace_open_pass_call(BPTR lock, trace_open_pass_t *pass, ULONG buffer_bytes)
+{
+    if (!pass->control) {
+        pass->control = AllocDosObject(DOS_EXALLCONTROL, NULL);
+        if (!pass->control) {
+            trace_note("allocation");
+            return FALSE;
+        }
+        pass->control->eac_LastKey = 0;
+    }
+    BOOL more = ExAll(lock, (struct ExAllData *)trace_exall_buffer, (LONG)buffer_bytes, ED_COMMENT,
+                      pass->control);
+    if (!more && IoErr() != ERROR_NO_MORE_ENTRIES) {
+        trace_note("ExAll error");
+        return FALSE;
+    }
+    pass->entries += pass->control->eac_Entries;
+    pass->done = !more;
+    return TRUE;
+}
+
+static void trace_open_pass_free(trace_open_pass_t *pass)
+{
+    if (pass->control) FreeDosObject(DOS_EXALLCONTROL, pass->control);
+    pass->control = NULL;
+}
+
+static ULONG trace_exnext(BPTR lock)
+{
+    struct FileInfoBlock *fib = AllocDosObject(DOS_FIB, NULL);
+    ULONG entries = 0;
+    if (!fib) {
+        trace_note("allocation");
+        return 0;
+    }
+    if (!Examine(lock, fib)) {
+        trace_note("Examine");
+    } else {
+        while (ExNext(lock, fib)) entries++;
+        if (IoErr() != ERROR_NO_MORE_ENTRIES) trace_note("ExNext error");
+    }
+    FreeDosObject(DOS_FIB, fib);
+    return entries;
+}
+
+static void trace_expect(ULONG got, ULONG want, const char *pass)
+{
+    if (got != want) trace_note(pass);
+}
+
+/* A file opened for reading and closed: the counter of the bound rises, the trees do not. */
+static void trace_read_one(const char *rel)
+{
+    char byte;
+    BPTR file = Open(vpath(rel), MODE_OLDFILE);
+    if (!file || Read(file, &byte, 1) != 1 || !Close(file)) trace_note("read a file");
+}
+
+static void trace_make_file(const char *rel, ULONG size)
+{
+    if (!write_seeded(vpath(rel), size, 0x7ACE) || !flush_volume()) trace_note("make a file");
+}
+
+static void trace_finish(const char *name)
+{
+    if (!trace_save(name)) trace_note("save the trace");
+    if (trace_failure) fail(name, trace_failure);
+    else pass(name);
+}
+
+#define TRACE_BEGIN(name) \
+    const char *T = name; \
+    if (!trace_reset()) { fail(T, "this is not the handler built with BFS_TRACE"); return; }
+
+/* Thirteen passes: the scripted run of the hit-rate counter (the hand-written
+ * expectations of hitrate-check.c). Two locks, a change, an abandoned pass, ExNext,
+ * a read, another directory and a pattern. */
+static void test_trace_thirteen(void)
+{
+    TRACE_BEGIN("trace13_60")
+    BOOL complete;
+    BPTR l1 = trace_lock("hrt"), l2, l3, l4;
+    trace_expect(trace_exall(l1, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 12, "P1");
+    trace_expect(trace_exall(l1, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 12, "P2");
+    if (l1) UnLock(l1);
+    l2 = trace_lock("hrt");
+    trace_expect(trace_exall(l2, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 12, "P3");
+    trace_make_file("hrt/extra", 10);
+    trace_expect(trace_exall(l2, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 13, "P4");
+    trace_expect(trace_exall(l2, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 13, "P5");
+    ULONG some = trace_exall(l2, TRACE_SMALL_BYTES, NULL, 1, TRUE, &complete);
+    if (some == 0 || some >= 13 || complete) trace_note("P6 should return some entries and not finish");
+    trace_expect(trace_exall(l2, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 13, "P7");
+    trace_expect(trace_exnext(l2), 13, "E1");
+    trace_expect(trace_exnext(l2), 13, "E2");
+    l3 = trace_lock("hrt");
+    trace_expect(trace_exnext(l3), 13, "E3");
+    trace_read_one("hrt/f01");
+    trace_expect(trace_exall(l2, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 13, "P8");
+    l4 = trace_lock("hrt2");
+    trace_expect(trace_exall(l4, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 5, "P9");
+    trace_expect(trace_exall(l2, TRACE_EXALL_BYTES, "f0#?", 0, FALSE, NULL), 9, "P10");
+    if (l4) UnLock(l4);
+    if (l3) UnLock(l3);
+    if (l2) UnLock(l2);
+    trace_finish(T);
+}
+
+/* Fourteen levels of directories: a lock on each, listed three times (new, other lock,
+ * same lock), then ExNext on the first locks, then the parents back to the root. */
+static BOOL trace_level_path(char *path, int size, int level)
+{
+    int n = 0, i;
+    static const char root[] = "deep";
+    for (i = 0; root[i]; i++) path[n++] = root[i];
+    for (i = 1; i <= level; i++) {
+        if (n + 4 >= size) return FALSE;
+        path[n++] = '/';
+        path[n++] = 'l';
+        path[n++] = (char)('0' + i / 10);
+        path[n++] = (char)('0' + i % 10);
+    }
+    path[n] = 0;
+    return TRUE;
+}
+
+static void test_trace_deep(void)
+{
+    TRACE_BEGIN("tracedeep_61")
+    BPTR first[15], second[15];
+    char rel[96];
+    int level;
+    for (level = 1; level <= 14; level++) {
+        if (!trace_level_path(rel, sizeof(rel), level)) trace_note("path");
+        first[level] = trace_lock(rel);
+    }
+    for (level = 1; level <= 14; level++)
+        trace_expect(trace_exall(first[level], TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL),
+                     level < 14 ? 3 : 2, "first descent");
+    for (level = 1; level <= 14; level++) {
+        trace_level_path(rel, sizeof(rel), level);
+        second[level] = trace_lock(rel);
+    }
+    for (level = 1; level <= 14; level++)
+        trace_expect(trace_exall(second[level], TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL),
+                     level < 14 ? 3 : 2, "second descent");
+    for (level = 1; level <= 14; level++)
+        trace_expect(trace_exall(second[level], TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL),
+                     level < 14 ? 3 : 2, "third descent");
+    for (level = 1; level <= 14; level++)
+        trace_expect(trace_exnext(first[level]), level < 14 ? 3 : 2, "ExNext descent");
+    for (level = 1; level <= 14; level++)
+        trace_expect(trace_exnext(first[level]), level < 14 ? 3 : 2, "second ExNext descent");
+    /* The parents back to the root, as a file browser goes up. */
+    BPTR here = DupLock(first[14]);
+    for (level = 14; level >= 1 && here; level--) {
+        BPTR up = ParentDir(here);
+        UnLock(here);
+        here = up;
+    }
+    if (here) UnLock(here);
+    for (level = 14; level >= 1; level--) {
+        if (first[level]) UnLock(first[level]);
+        if (second[level]) UnLock(second[level]);
+    }
+    trace_finish(T);
+}
+
+/* One folder of 600 entries: a listing that takes many calls, then ExNext's 600 calls. */
+static void test_trace_flat(void)
+{
+    TRACE_BEGIN("traceflat_62")
+    BPTR l1 = trace_lock("flat"), l2;
+    trace_expect(trace_exall(l1, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 600, "ExAll 1");
+    trace_expect(trace_exall(l1, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 600, "ExAll 2");
+    trace_expect(trace_exnext(l1), 600, "ExNext 1");
+    trace_expect(trace_exnext(l1), 600, "ExNext 2");
+    l2 = trace_lock("flat");
+    trace_expect(trace_exall(l2, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 600, "ExAll 3");
+    if (l2) UnLock(l2);
+    if (l1) UnLock(l1);
+    trace_finish(T);
+}
+
+/* A folder that changes between the passes: a copy, a rename, a delete, a change in
+ * another folder, and a change in the middle of a pass. */
+static void test_trace_modify(void)
+{
+    TRACE_BEGIN("tracemod_63")
+    char a[96], b[96];
+    BPTR l = trace_lock("work");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 9, "P1");
+    /* A copy of w01. */
+    {
+        BPTR in = Open(vpath("work/w01"), MODE_OLDFILE), out;
+        LONG got = in ? Read(in, databuf, 64) : -1;
+        if (in) Close(in);
+        out = got > 0 ? Open(vpath("work/copy1"), MODE_NEWFILE) : 0;
+        if (!out || Write(out, databuf, got) != got || !Close(out) || !flush_volume())
+            trace_note("copy");
+    }
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 10, "P2");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 10, "P3");
+    if (!volpath(a, sizeof(a), "work/copy1") || !volpath(b, sizeof(b), "work/copy2") ||
+        !Rename(a, b) || !flush_volume())
+        trace_note("rename");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 10, "P4");
+    if (!DeleteFile(vpath("work/copy2")) || !flush_volume()) trace_note("delete");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 9, "P5");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 9, "P6");
+    trace_make_file("aside/other1", 10); /* another folder; the stamps cover the whole volume */
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 9, "P7");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 9, "P8");
+    /* P9: the volume changes between two calls of one pass. */
+    {
+        trace_open_pass_t pass = {NULL, 0, FALSE};
+        if (trace_open_pass_call(l, &pass, TRACE_SMALL_BYTES) && !pass.done) {
+            trace_make_file("aside/other2", 10);
+            while (!pass.done && trace_open_pass_call(l, &pass, TRACE_SMALL_BYTES)) {
+            }
+        }
+        trace_expect(pass.entries, 9, "P9");
+        trace_open_pass_free(&pass);
+    }
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 9, "P10");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 9, "P11");
+    if (l) UnLock(l);
+    trace_finish(T);
+}
+
+/* Reading files raises the counter of the bound but not the stamps of the trees. */
+static void test_trace_read(void)
+{
+    TRACE_BEGIN("traceread_64")
+    BPTR l = trace_lock("hrt2");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 5, "P1");
+    trace_read_one("hrt2/f01");
+    trace_read_one("hrt2/f02");
+    trace_read_one("hrt2/f01");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 5, "P2");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 5, "P3");
+    trace_read_one("hrt2/f03");
+    trace_expect(trace_exnext(l), 5, "E1");
+    trace_expect(trace_exnext(l), 5, "E2");
+    if (l) UnLock(l);
+    trace_finish(T);
+}
+
+/* Passes with a match string. */
+static void test_trace_pattern(void)
+{
+    TRACE_BEGIN("tracepat_65")
+    BPTR l = trace_lock("mixed");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, "#?.txt", 0, FALSE, NULL), 4, "P1");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 10, "P2");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, "#?.iff", 0, FALSE, NULL), 3, "P3");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, "(a|c)#?", 0, FALSE, NULL), 7, "P4");
+    if (l) UnLock(l);
+    trace_finish(T);
+}
+
+/* A pass abandoned in each of the ways: ExAllEnd, a restart, UnLock of an ExAll pass,
+ * UnLock of an ExNext pass. */
+static void test_trace_abort(void)
+{
+    TRACE_BEGIN("traceabort_66")
+    BOOL complete;
+    BPTR l = trace_lock("hrt2"), l2, l3;
+    ULONG some = trace_exall(l, TRACE_SMALL_BYTES, NULL, 1, TRUE, &complete);
+    if (some == 0 || some >= 5 || complete) trace_note("P1 should return some entries and not finish");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 5, "P2");
+    /* A restart: a new pass on the lock while the old one is open. */
+    some = trace_exall(l, TRACE_SMALL_BYTES, NULL, 1, FALSE, &complete);
+    if (some == 0 || some >= 5 || complete) trace_note("P3 should return some entries and not finish");
+    trace_expect(trace_exall(l, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 5, "P4");
+    /* UnLock in the middle of a pass. */
+    some = trace_exall(l, TRACE_SMALL_BYTES, NULL, 1, FALSE, &complete);
+    if (some == 0 || some >= 5 || complete) trace_note("P5 should return some entries and not finish");
+    UnLock(l);
+    l2 = trace_lock("hrt2");
+    trace_expect(trace_exall(l2, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 5, "P6");
+    /* ExNext abandoned by UnLock. */
+    {
+        struct FileInfoBlock *fib = AllocDosObject(DOS_FIB, NULL);
+        if (!fib || !Examine(l2, fib) || !ExNext(l2, fib) || !ExNext(l2, fib)) trace_note("ExNext");
+        if (fib) FreeDosObject(DOS_FIB, fib);
+    }
+    UnLock(l2);
+    l3 = trace_lock("hrt2");
+    trace_expect(trace_exnext(l3), 5, "E1");
+    if (l3) UnLock(l3);
+    trace_finish(T);
+}
+
+/* ExAll and ExNext over one directory at the same time, through two locks. */
+static void test_trace_mixed(void)
+{
+    TRACE_BEGIN("tracemix_67")
+    BPTR la = trace_lock("hrt2"), lb = trace_lock("hrt2");
+    trace_open_pass_t pass = {NULL, 0, FALSE};
+    if (trace_open_pass_call(la, &pass, TRACE_SMALL_BYTES) && pass.done) trace_note("A1 ended early");
+    trace_expect(trace_exnext(lb), 5, "E1");
+    while (!pass.done && trace_open_pass_call(la, &pass, TRACE_SMALL_BYTES)) {
+    }
+    trace_expect(pass.entries, 5, "A1");
+    trace_open_pass_free(&pass);
+    trace_expect(trace_exall(la, TRACE_EXALL_BYTES, NULL, 0, FALSE, NULL), 5, "A2");
+    trace_expect(trace_exnext(lb), 5, "E2");
+    if (lb) UnLock(lb);
+    if (la) UnLock(la);
+    trace_finish(T);
+}
+#endif
+
 /* ── Test table ────────────────────────────────────────────── */
 
 typedef void (*test_fn)(void);
@@ -2518,9 +2964,18 @@ typedef void (*test_fn)(void);
 static const struct { const char *name; test_fn fn; BOOL image_only; } all_tests[] = {
 #define BFS_TEST(name, fn) {#name, fn, FALSE},
 #define BFS_IMAGE_TEST(name, fn) {#name, fn, TRUE},
+/* A trace scenario needs the handler built with BFS_TRACE and an image made by
+ * tools/bfs-trace-image.c. It exists only in the guest built with
+ * BFS_TRACE_SCENARIOS and runs only when a filter term names it exactly. */
+#ifdef BFS_TRACE_SCENARIOS
+#define BFS_TRACE_TEST(name, fn) {#name, fn, TRUE},
+#else
+#define BFS_TRACE_TEST(name, fn)
+#endif
 #include "bfs-test-cases.def"
 #undef BFS_TEST
 #undef BFS_IMAGE_TEST
+#undef BFS_TRACE_TEST
     {NULL, NULL, FALSE}
 };
 
@@ -2580,6 +3035,10 @@ static int filter_names(const char *str, const char *filter)
 
 static int test_selected(int index, const char *filter)
 {
+#ifdef BFS_TRACE_SCENARIOS
+    /* The term "traces" selects every trace scenario; their names start with "trace". */
+    if (tool_memcmp(all_tests[index].name, "trace", 5) == 0 && filter_names("traces", filter)) return 1;
+#endif
     if (all_tests[index].image_only) return filter_names(all_tests[index].name, filter);
     return filter_matches(all_tests[index].name, filter);
 }

@@ -265,12 +265,49 @@ jobs:
           bash emulator-test/linux-exchange.sh \
             "$output/linux-normal.bfs" "$output/linux-interrupted.bfs"
 
+      # The trace scenarios (docs/exall-trace.md): the handler built with BFS_TRACE and the
+      # guest built with BFS_TRACE_SCENARIOS run eight scripted listings on the AROS ROM,
+      # twice from scratch. Every pass must have the class derived by hand, and the two
+      # runs must give the same image and the same SHA-256 for every trace. They use their
+      # own emulator runtime under build/trace-scenarios, so the single run.* directory
+      # that the FUSE step above relies on is untouched.
+      - name: Run the trace scenarios on the AROS ROM, twice, and compare the runs
+        run: |
+          set -euo pipefail
+          make trace-scenarios AMIGA_PREFIX="${{ steps.toolchain.outputs.prefix }}" \
+            TRACE_SCENARIO_ARGS="--lane aros --repeat 2"
+
+      - name: Keep licensed files out of every uploaded path
+        if: always()
+        run: tools/check-no-licensed-files.sh build/emulator/run.* build/trace-scenarios/aros/results
+
       - name: Preserve emulator evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: amiga-integration-evidence
           path: build/emulator/run.*
+          if-no-files-found: error
+
+      - name: Preserve trace scenario evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trace-scenario-evidence
+          path: build/trace-scenarios/aros/results
+          if-no-files-found: error
+
+      # What the optional Kickstart job needs: our own handler, guest and image tool, and
+      # the decoded AROS traces to compare with. Nothing licensed.
+      - name: Hand the trace kit to the Kickstart job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trace-kit
+          path: |
+            build/amiga/bfshandler-trace
+            build/amiga/bfs-test-trace
+            build/host/bfs-trace-image
+            build/trace-scenarios/aros/results/run1/*.trace
           if-no-files-found: error
 
       - name: Preserve baseline refusal evidence
@@ -281,11 +318,107 @@ jobs:
           path: ${{ runner.temp }}/fuse-baseline-refusal
           if-no-files-found: error
 
+  # The same scenarios on a Kickstart ROM, optional: the ROM is not in the repository and
+  # not in a secret (the Kickstart is 512 KiB, a secret may hold 48 KB). It lives in a
+  # private bucket, which this job reads with read-only keys held by the environment
+  # amiga-assets, so only the refs that environment allows can get them. Without the
+  # variables (a fork, a Dependabot run, a bucket not set up yet) the job says so and
+  # succeeds: tools/check-ci-results.sh accepts it as intended (a pull request skips it).
+  # emulator-test/README.md,
+  # "Licensed files", has the variables and what to do when they are missing on main.
+  kickstart-lane:
+    name: Kickstart Trace Lane (optional)
+    # Only on main and by hand: the environment gives its keys to the refs it allows (main),
+    # and a pull request would be refused by it. A pull request skips the job, which the
+    # aggregate gate accepts.
+    if: github.event_name != 'pull_request'
+    needs: integration-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment: amiga-assets
+    env:
+      # Endpoint, bucket and region may be variables or, if you prefer them hidden, secrets.
+      BFS_ASSETS_S3_ENDPOINT: ${{ secrets.BFS_ASSETS_S3_ENDPOINT || vars.BFS_ASSETS_S3_ENDPOINT }}
+      BFS_ASSETS_S3_BUCKET: ${{ secrets.BFS_ASSETS_S3_BUCKET || vars.BFS_ASSETS_S3_BUCKET }}
+      BFS_ASSETS_S3_REGION: ${{ secrets.BFS_ASSETS_S3_REGION || vars.BFS_ASSETS_S3_REGION }}
+      BFS_ASSETS_S3_ACCESS_KEY_ID: ${{ secrets.BFS_ASSETS_S3_ACCESS_KEY_ID }}
+      BFS_ASSETS_S3_SECRET_ACCESS_KEY: ${{ secrets.BFS_ASSETS_S3_SECRET_ACCESS_KEY }}
+      ASSETS_REQUIRED: ${{ vars.BFS_ASSETS_REQUIRED }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Is the asset bucket configured?
+        id: assets
+        run: |
+          set -euo pipefail
+          if tools/fetch-amiga-assets.sh --check; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Kickstart lane skipped::The asset bucket is not configured here, so the Kickstart lane did not run. The AROS lane is the required gate."
+            echo "The Kickstart lane was skipped: the asset bucket is not configured for this run." >> "$GITHUB_STEP_SUMMARY"
+            # Once the bucket works, the repository variable BFS_ASSETS_REQUIRED=true makes
+            # a missing configuration on main a failure instead of a notice.
+            if [[ "$ASSETS_REQUIRED" == true && "$GITHUB_REF" == refs/heads/main ]]; then
+              echo "::error title=Kickstart lane required::BFS_ASSETS_REQUIRED is true and the bucket is not configured on main."
+              exit 1
+            fi
+          fi
+
+      - name: Install the emulator
+        if: steps.assets.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends fs-uae xvfb
+
+      - name: Get the trace kit and the AROS traces
+        if: steps.assets.outputs.configured == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: trace-kit
+          path: build
+
+      - name: Fetch the Kickstart ROM and run the scenarios twice
+        if: steps.assets.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          chmod +x build/amiga/bfshandler-trace build/amiga/bfs-test-trace build/host/bfs-trace-image
+          # Outside every path that a step uploads.
+          tools/fetch-amiga-assets.sh "$RUNNER_TEMP/amiga-assets" A1200.47.102.rom
+          BFS_KICKSTART_ROM="$RUNNER_TEMP/amiga-assets/A1200.47.102.rom" \
+            bash emulator-test/trace-scenarios.sh --lane kickstart --repeat 2
+
+      - name: Compare the classes and the packets with the AROS run
+        if: steps.assets.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          python3 tools/exall_trace.py compare build/trace-scenarios/aros/results/run1 \
+            build/trace-scenarios/kickstart/results/run1 --labels aros kickstart | tee "$RUNNER_TEMP/compare.txt"
+          { echo '### Kickstart against AROS'; echo '```'; cat "$RUNNER_TEMP/compare.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          cp "$RUNNER_TEMP/compare.txt" build/trace-scenarios/kickstart/results/compare-with-aros.txt
+
+      - name: Delete the downloaded licensed files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/amiga-assets"
+
+      - name: Keep licensed files out of the uploaded path
+        if: steps.assets.outputs.configured == 'true'
+        run: tools/check-no-licensed-files.sh build/trace-scenarios/kickstart/results
+
+      - name: Preserve Kickstart trace evidence
+        if: steps.assets.outputs.configured == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kickstart-trace-evidence
+          path: build/trace-scenarios/kickstart/results
+          if-no-files-found: error
+
   ci-success:
     name: CI Success
     if: always()
     needs:
-      [commit-hygiene, quality, host-tests, linux-build, morphos-build, fuse-conformance, fault-corruption-qualification, sanitizers, static-analysis, coverage, integration-test]
+      [commit-hygiene, quality, host-tests, linux-build, morphos-build, fuse-conformance, fault-corruption-qualification, sanitizers, static-analysis, coverage, integration-test, kickstart-lane]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

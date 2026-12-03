@@ -1,0 +1,20 @@
+run 1: image 34f56c50edfc631bf95d8a070ddd3b1224a9ffb0ca4e69262b397726256d98bc
+run 1: trace13_60: as expected (13 passes)
+run 1: tracedeep_61: as expected (70 passes)
+run 1: traceflat_62: as expected (5 passes)
+run 1: tracemod_63: as expected (11 passes)
+run 1: traceread_64: as expected (5 passes)
+run 1: tracepat_65: as expected (4 passes)
+run 1: traceabort_66: as expected (8 passes)
+run 1: tracemix_67: as expected (4 passes)
+run 2: image 34f56c50edfc631bf95d8a070ddd3b1224a9ffb0ca4e69262b397726256d98bc
+run 2: trace13_60: as expected (13 passes)
+run 2: tracedeep_61: as expected (70 passes)
+run 2: traceflat_62: as expected (5 passes)
+run 2: tracemod_63: as expected (11 passes)
+run 2: traceread_64: as expected (5 passes)
+run 2: tracepat_65: as expected (4 passes)
+run 2: traceabort_66: as expected (8 passes)
+run 2: tracemix_67: as expected (4 passes)
+determinism: 2 runs gave the same image and the same SHA-256 for every trace
+trace scenarios on the aros lane: passed (8 scenarios, 2 run(s))

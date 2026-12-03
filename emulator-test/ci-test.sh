@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# Run the Amiga integration suite against a minimal, checksum-verified AROS system.
+# Run the Amiga integration suite against a minimal, checksum-verified AROS system,
+# or, when BFS_KICKSTART_ROM names a Kickstart, on that ROM (the optional lane
+# described in emulator-test/README.md). The FS-UAE configuration comes from
+# fsuae-config.sh, which the trace scenarios and the capture use as well.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=emulator-test/fsuae-config.sh
+source "$script_dir/fsuae-config.sh"
 project_dir=$(cd "$script_dir/.." && pwd)
 build_dir=${BFS_BUILD_DIR:-"$project_dir/build"}
 runtime_dir=${BFS_EMULATOR_RUNTIME:-"$build_dir/emulator"}
@@ -14,6 +19,7 @@ fixture=${BFS_TEST_HDF:-}
 timeout_seconds=${BFS_TEST_TIMEOUT:-1800}
 profile=${BFS_TEST_PROFILE:-full}
 filter=${BFS_TEST_FILTER:-}
+kickstart=${BFS_KICKSTART_ROM:-}
 
 case "$profile" in
     full|quick) ;;
@@ -30,14 +36,20 @@ esac
     exit 2
 }
 
-mkdir -p "$aros_dir"
-(cd "$project_dir" && tools/install-aros-rom.sh "$aros_dir")
-
-fsuae=
-if command -v fs-uae >/dev/null 2>&1; then
-    fsuae=$(command -v fs-uae)
+if [[ -n "$kickstart" ]]; then
+    [[ -f "$kickstart" ]] || { printf 'ERROR: Kickstart ROM not found: %s\n' "$kickstart" >&2; exit 2; }
+    rom_files=("$kickstart")
+    FSUAE_KICKSTART=$kickstart
+    FSUAE_KICKSTART_EXT=
+else
+    mkdir -p "$aros_dir"
+    (cd "$project_dir" && tools/install-aros-rom.sh "$aros_dir")
+    rom_files=("$aros_dir/aros-amiga-m68k-rom.bin" "$aros_dir/aros-amiga-m68k-ext.bin")
+    FSUAE_KICKSTART=${rom_files[0]}
+    FSUAE_KICKSTART_EXT=${rom_files[1]}
 fi
-[[ -n "$fsuae" ]] || { printf 'ERROR: fs-uae is required.\n' >&2; exit 2; }
+
+command -v fs-uae >/dev/null 2>&1 || { printf 'ERROR: fs-uae is required.\n' >&2; exit 2; }
 [[ -f "$handler" ]] || { printf 'ERROR: handler not found: %s\n' "$handler" >&2; exit 2; }
 [[ -f "$test_binary" ]] || {
     printf 'ERROR: integration test binary not found: %s\n' "$test_binary" >&2
@@ -84,43 +96,19 @@ else
     "$bfs" format "$hdf" --label BFSTest --block-size 4096
 fi
 
-cat > "$config" <<EOF
-[fs-uae]
-amiga_model = A1200
-chip_memory = 2048
-fast_memory = 8192
-cpu = 68040
-uae_cpu_speed = max
-uae_cpu_24bit_addressing = false
-kickstart_file = $aros_dir/aros-amiga-m68k-rom.bin
-kickstart_ext_file = $aros_dir/aros-amiga-m68k-ext.bin
-hard_drive_0 = $system_dir
-hard_drive_0_label = System
-hard_drive_0_priority = 0
-hard_drive_1 = $hdf
-hard_drive_1_file_system = $system_dir/L/bfshandler
-floppy_speed = 0
-audio_driver = null
-window_hidden = 1
-automatic_input_grab = 0
-EOF
+FSUAE_SYSTEM_DIR=$system_dir
+FSUAE_BFS_IMAGE=$hdf
+FSUAE_BFS_HANDLER=$system_dir/L/bfshandler
+fsuae_write_config "$config"
 
 digest=(shasum -a 256)
 if command -v sha256sum >/dev/null 2>&1; then digest=(sha256sum); fi
-"${digest[@]}" "$system_dir/L/bfshandler" "$system_dir/C/bfs-test" \
-    "$aros_dir/aros-amiga-m68k-rom.bin" "$aros_dir/aros-amiga-m68k-ext.bin"
+"${digest[@]}" "$system_dir/L/bfshandler" "$system_dir/C/bfs-test" "${rom_files[@]}"
 
 printf 'Starting FS-UAE integration test with a %ss timeout.\n' "$timeout_seconds"
-command=("$fsuae" "$config")
-if [[ "$(uname -s)" == Linux ]]; then
-    command -v xvfb-run >/dev/null 2>&1 || {
-        printf 'ERROR: xvfb-run is required on Linux.\n' >&2
-        exit 2
-    }
-    command=(xvfb-run -a "${command[@]}")
-fi
+fsuae_command "$config"
 FSEMU_AUDIO_DRIVER=null python3 "$script_dir/ci_runner.py" \
     --result "$result" --log "$emulator_log" --profile "$profile" \
     --filter "$filter" \
     --timeout "$timeout_seconds" --inventory "$run_dir/test-cases.def" \
-    -- "${command[@]}"
+    -- "${FSUAE_COMMAND[@]}"

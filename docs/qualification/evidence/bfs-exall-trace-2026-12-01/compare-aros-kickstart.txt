@@ -1,0 +1,6 @@
+8 scenarios compared, aros against kickstart
+FINDING: tracemod_63: lock events (new/free, packet) ('free', 15): aros 8, kickstart 1
+FINDING: tracemod_63: lock events (new/free, packet) ('new', 19): aros 2, kickstart 0
+FINDING: tracemod_63: lock events (new/free, packet) ('new', 29): aros 3, kickstart 0
+FINDING: tracemod_63: lock events (new/free, packet) ('new', 8): aros 3, kickstart 1
+identical classes; the packet use differs as listed
