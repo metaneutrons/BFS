@@ -1,15 +1,48 @@
 # Attribution scope
 
-Fixed before execution, 4 December 2026.
+Fixed before execution, 4 December 2026. Retargeted the same evening from
+Cachy to a Lima VM on the Mac (see Host); the first version is commit
+`1c305770`. Nothing had been measured when the target changed.
 
 The main session wants to close as much of the gap to PFS3 as possible without
 a format change and without ExAll. The gaps are those of the
 [v0.3.0 report](../../bfs-v0.3.0-performance-2026-10-12.md): appends 1.6–1.8,
 small-file creation and deletion 1.7–1.8, small reads 1.26 and ExNext
-1.5–2.1 times the PFS3 time. Lookups and large transfers are at or below 1.05
-and must not get worse. This step is the diagnosis: it measures what the
-handler does per operation on today's `main` and changes no production code.
-Counts that date from before #83, #87 and #88 are not reused.
+1.5–2.1 times the PFS3 time, measured on Cachy. Lookups and large transfers
+are at or below 1.05 and must not get worse. This step is the diagnosis: it
+measures what the handler does per operation on today's `main` and changes no
+production code. Counts that date from before #83, #87 and #88 are not
+reused.
+
+## Host
+
+Cachy was unreachable from the Mac on 4 December (SSH timeout, no route). The
+series runs in a new Lima VM `bfs-bench` on the same Mac instead:
+
+- Mac: Apple M5 Max, macOS 27.2.1 (26B131), Lima 2.3.0.
+- VM: Ubuntu 24.04 arm64 (kernel 6.8.0-147), `vz`, 8 CPUs, 16 GiB, 40 GiB
+  disk, no host mounts; files go in as tar archives. The existing VM
+  `ami-rust-local-arm64` is not touched. The Mac is kept awake with
+  `caffeinate` during the series. The VM is stopped afterwards, not deleted.
+- Emulator: FS-UAE 3.1.66 from the Ubuntu package, with the configuration of
+  `emulator-test/run-bench.sh` (A1200, 68040, `uae_cpu_speed = max`, 2 MiB
+  chip, 8 MiB fast). The emulator log shows `JIT=0`: the benchmark
+  configuration does not enable the JIT, and whether the arm64 build has a
+  usable one was not tested. Cachy and the Mac use FS-UAE 3.2.35.
+- Tools: amitools 0.10.1 (`rdbtool`), GCC and make of the distribution; the
+  formatter `build/host/bfs` is built inside the VM from the archived source,
+  so it is an arm64 Linux binary whose hash is recorded, not fixed here.
+- A smoke start (`deep-compare`, probe handler, bfs-first) checked the VM
+  before this scope was retargeted. It took 29 s and passed the verifier. It
+  is not one of the 20 starts and its values are not used.
+
+With `uae_cpu_speed = max` the emulated 68040 runs as fast as the host allows,
+so the emulated times depend on the host. The Mac VM is several times faster
+than Cachy (the smoke start measured 17.9 ms for 40 small creates; the
+October series on Cachy took hundreds of milliseconds), and the balance
+between CPU work and emulated device time differs. Counts are exact and do not
+depend on the host. Times are used only as the BFS / PFS3 ratio inside one
+start and are not comparable with Cachy or with the October series.
 
 ## Handlers and guests
 
@@ -30,22 +63,23 @@ The probe handlers do not build on today's NDK headers: `-Werror=pointer-sign`
 stops at `src/amiga/perf_probe.c:142` (`TIMERNAME` against `CONST_STRPTR`).
 They are built with `make AMIGA_STRICT_WARNINGS='-Wall -Wextra -Werror
 -Wframe-larger-than=16384 -Wno-pointer-sign'`, which changes diagnostics and
-no source line. The probe handlers serve counts. Their times are not used.
+no source line. The break is an open point of the report; its fix belongs in
+a separate change. The probe handlers serve counts. Their times are not used.
 
 `fs-compare-bench` is not the pinned guest `eb641e32…` of the October series.
 #87 added the split modes to the same source file; the phases of `compare` and
 `deep-compare` run the same code as before. The release part therefore uses
-today's guest, and its medians are compared with the 12 October report as a
-plausibility check, not pooled with it.
+today's guest, and nothing is pooled with the October series.
 
-PFS3 (`bc72fac…`), ROM (`68f9d3a…`), formatter (`a34639e…`, from the v0.3.0
-workspace, format v3 unchanged) and RDB Buffers = 30 are those of the earlier
-series. The emulator scripts, `tools/verify-split-bench.py` and the headers
-they read are those of `aabb2212`.
+PFS3 (`bc72fac…`) and the ROM (`68f9d3a3…`) are the local copies in
+`emulator-test/.assets` and `.cache` of the checkout; they go into the VM only
+and not into the repository or the evidence. RDB Buffers = 30 as before. The
+emulator scripts, `tools/verify-split-bench.py` and the headers they read are
+those of `aabb2212`.
 
 ## Emulator run
 
-Exactly 20 fresh Cachy starts, in this order, each part with alternating
+Exactly 20 fresh starts in the VM, in this order, each part with alternating
 order (rounds 1 and 3 BFS first, rounds 2 and 4 PFS3 first; for part `rel`
 rounds 1, 3, 5, 7 BFS first):
 
@@ -56,11 +90,12 @@ rounds 1, 3, 5, 7 BFS first):
 | `split` | `split-write-compare` | `write-probe` | `fs-compare-write-bench` | 4 |
 | `splitd` | `split-write-durable-compare` | `write-probe` | `fs-compare-write-bench` | 4 |
 
-The launch script stops `snapdog-runner` and Coffin for the series, refuses
-to run while a CI worker is active and restores both on exit; it is
-byte-identical to the one of the earlier pilots. No retries, exclusions or
-extensions; no pooling with earlier runs. If a start fails, the series stops
-there and everything is reported as failed, with the raw record kept.
+`launch-lima.sh` stages the workspace and starts `run-profile.sh` detached in
+the VM; the run script refuses to start an emulator while another one runs
+and records the host identity and the load before every start. No retries,
+exclusions or extensions; no pooling with earlier runs. If a start fails, the
+series stops there and everything is reported as failed, with the raw record
+kept.
 
 ## Reading
 
@@ -93,11 +128,14 @@ A part is interpreted only if all its starts pass
   up and not extrapolated into a speedup. Ticks become microseconds with the
   reported `CLOCK_HZ`. The report names the largest sampled scopes per phase,
   with their sample stride.
-- **Times** come from part `rel` only: per phase, the median over the eight
-  starts of the BFS time and of the PFS3 time, the median of the per-start
-  ratio, and the time per operation. A phase whose median ratio differs from
-  the v0.3.0 report by more than 15 % is named. The PFS3 times of the probe
-  parts serve as a plausibility check.
+- **Times** come from part `rel` only, and only as ratios: per phase, the
+  median over the eight starts of the per-start BFS / PFS3 ratio, with its
+  range and the medians of both orders. The BFS and PFS3 times of this host
+  are shown as a pair, also per operation (phase time divided by the
+  operations of the guest), and never compared across hosts. The report puts the ratios beside
+  those of the v0.3.0 report and says where they differ; a difference is
+  reported and not corrected. The PFS3 times of the probe parts serve as a
+  plausibility check.
 - **Too much:** for each target phase the report states the minimum that the
   semantics of the operation require, derived from the code and from the
   design documents, and sets the measured count against it. It names the
