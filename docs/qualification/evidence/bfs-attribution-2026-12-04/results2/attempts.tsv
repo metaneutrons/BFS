@@ -1,0 +1,11 @@
+slot	attempt	status	run_name	detail
+1	1	accepted	attr2-split-1-bfs-first	
+2	1	rejected	attr2-split-2-pfs3-first	ERROR: bfs.SEQ_READ_8M: read-only phase has nonzero NODE_CRC_WRITE_SAMPLE_TICKS
+2	2	rejected	attr2-split-2-pfs3-first-a2	ERROR: bfs.SEQ_READ_8M: read-only phase has nonzero NODE_CRC_WRITE_SAMPLE_TICKS
+2	3	accepted	attr2-split-2-pfs3-first-a3	
+3	1	accepted	attr2-split-3-bfs-first	
+4	1	accepted	attr2-split-4-pfs3-first	
+5	1	accepted	attr2-splitd-1-bfs-first	
+6	1	accepted	attr2-splitd-2-pfs3-first	
+7	1	accepted	attr2-splitd-3-bfs-first	
+8	1	accepted	attr2-splitd-4-pfs3-first	

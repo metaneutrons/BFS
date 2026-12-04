@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: MPL-2.0
 """Verify and summarize the attribution run of 4 December 2026.
 
-Applies the reading fixed in PILOT_SCOPE.md to results/: runs the strict
-repository verifier on every start, reads the times from part `rel`, the exact
-counts from parts `deep`, `split` and `splitd`, and writes summary.json and
-tables.md. Probe intervals are inclusive and nested. Nothing here adds or
-extrapolates them; the largest sampled scopes are ranked, never summed.
+Applies the reading fixed in PILOT_SCOPE.md: parts `rel` and `deep` come from
+results/ (run 1), parts `split` and `splitd` from results2/ (run 2, accepted
+attempts only, see attempts.tsv). It runs the strict repository verifier on
+every evaluated start, reads the times from part `rel`, the exact counts from
+parts `deep`, `split` and `splitd`, and writes summary.json and tables.md.
+Probe intervals are inclusive and nested. Nothing here adds or extrapolates
+them; the largest sampled scopes are ranked, never summed.
 """
 import csv
 import json
@@ -19,6 +21,7 @@ BUNDLE = Path(__file__).resolve().parent
 ROOT = BUNDLE.parents[3]
 VERIFIER = ROOT / "emulator-test/verify-bench-results.sh"
 RESULTS = BUNDLE / "results"
+RESULTS2 = BUNDLE / "results2"
 PARTS = {
     "rel": ("compare", "tsv"),
     "deep": ("deep-compare", "deep-compare.tsv"),
@@ -42,7 +45,7 @@ OPERATIONS = {
 }
 TARGETS = tuple(OPERATIONS)
 VARIATION_BOUND = 0.05
-SCOPE_TOP = 8
+SCOPE_TOP = 16
 # Counts that appear in the per-operation tables, in reading order.
 COUNTS = (
     "PACKET_CALLS", "PACKET_OPEN_CALLS", "PACKET_READ_CALLS", "PACKET_WRITE_CALLS",
@@ -118,6 +121,23 @@ def scope_rows(values, phase, stage, hz):
     return rows
 
 
+def read_tsv(path):
+    with path.open(encoding="ascii") as stream:
+        return list(csv.DictReader(stream, delimiter="\t"))
+
+
+def load_schedule():
+    """Evaluated starts: run 1 rows for rel and deep, accepted run 2 attempts for the rest."""
+    rows = [dict(row, root=RESULTS) for row in read_tsv(RESULTS / "schedule.tsv")
+            if row["part"] in ("rel", "deep")]
+    slots = {row["slot"]: row for row in read_tsv(RESULTS2 / "schedule.tsv")}
+    accepted = {row["slot"]: row for row in read_tsv(RESULTS2 / "attempts.tsv")
+                if row["status"] == "accepted"}
+    for slot, attempt in accepted.items():
+        rows.append(dict(slots[slot], run_name=attempt["run_name"], root=RESULTS2))
+    return rows
+
+
 def part_runs(schedule, part):
     return [row for row in schedule if row["part"] == part]
 
@@ -126,7 +146,7 @@ def read_part(schedule, part):
     mode, suffix = PARTS[part]
     runs = []
     for row in part_runs(schedule, part):
-        results = RESULTS / row["run_name"] / "system/Results"
+        results = row["root"] / row["run_name"] / "system/Results"
         runs.append({"row": row, "bfs": load(results / f"bfs.{suffix}"),
                      "pfs3": load(results / f"pfs3.{suffix}")})
     return mode, runs
@@ -244,10 +264,10 @@ def write_tables(summary):
 
 def main():
     skip_verify = "--no-verify" in sys.argv
-    with (RESULTS / "schedule.tsv").open(encoding="ascii") as stream:
-        schedule = list(csv.DictReader(stream, delimiter="\t"))
+    schedule = load_schedule()
     expected = {"rel": 8, "deep": 4, "split": 4, "splitd": 4}
-    summary = {"verified": {}, "counts": {}, "times": {}}
+    summary = {"verified": {}, "counts": {}, "times": {},
+               "attempts": read_tsv(RESULTS2 / "attempts.tsv")}
     failed = []
     for part, number in expected.items():
         rows = part_runs(schedule, part)
@@ -255,7 +275,7 @@ def main():
             failed.append(f"{part}: {len(rows)} starts, expected {number}")
             continue
         for row in rows:
-            ok = skip_verify or verify(RESULTS / row["run_name"], PARTS[part][0])
+            ok = skip_verify or verify(row["root"] / row["run_name"], PARTS[part][0])
             summary["verified"][row["run_name"]] = ok
             if not ok:
                 failed.append(f"{row['run_name']}: verifier rejected")
