@@ -1411,16 +1411,21 @@ static LONG Pfs4ToDosError(bfs_err_t err)
     }
 }
 
+static LONG ProtectionError(uint32_t protection, uint32_t mask)
+{
+    uint32_t denied = protection & mask;
+    if (denied & FIBF_DELETE) return ERROR_DELETE_PROTECTED;
+    if (denied & FIBF_WRITE) return ERROR_WRITE_PROTECTED;
+    if (denied & FIBF_READ) return ERROR_READ_PROTECTED;
+    return 0;
+}
+
 static LONG CheckProtection(struct bfs_handler *h, uint32_t ino, uint32_t mask)
 {
     bfs_inode_t inode;
     bfs_err_t err = bfs_inode_read(&h->fs.inode_tree, ino, &inode);
     if (err != BFS_OK) return Pfs4ToDosError(err);
-    uint32_t denied = bfs_be32(inode.protection) & mask;
-    if (denied & FIBF_DELETE) return ERROR_DELETE_PROTECTED;
-    if (denied & FIBF_WRITE) return ERROR_WRITE_PROTECTED;
-    if (denied & FIBF_READ) return ERROR_READ_PROTECTED;
-    return 0;
+    return ProtectionError(bfs_be32(inode.protection), mask);
 }
 
 static void SampleInodeStamp(void *context, bfs_inode_stamp_t *stamp)
@@ -2862,11 +2867,6 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
             break;
         }
 
-        uint32_t mask = pkt->dp_Type == ACTION_FINDOUTPUT ?
-                        FIBF_DELETE | FIBF_WRITE : FIBF_READ;
-        res2 = CheckProtection(h, ino, mask);
-        if (res2) { FreeVec(open_file); break; }
-
         err = bfs_file_open(&open_file->file, &h->fs, ino);
         if (err != BFS_OK) {
             if (!existed) {
@@ -2877,6 +2877,12 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
             res2 = Pfs4ToDosError(err);
             break;
         }
+        /* The check uses the inode the open just read, so the two agree and
+         * the packet reads the inode once. */
+        uint32_t mask = pkt->dp_Type == ACTION_FINDOUTPUT ?
+                        FIBF_DELETE | FIBF_WRITE : FIBF_READ;
+        res2 = ProtectionError(bfs_file_protection(&open_file->file), mask);
+        if (res2) { FreeVec(open_file); break; }
         if (pkt->dp_Type == ACTION_FINDOUTPUT && existed) {
             /* Existing file opened for output — truncate to 0 */
             err = bfs_file_truncate(&open_file->file, 0);
@@ -2908,12 +2914,12 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
             break;
         }
 
-        res2 = CheckProtection(h, f->inode_nr, FIBF_READ);
-        if (res2) break;
-        int32_t n = bfs_file_read(f, buf, (uint32_t)len);
+        /* The core checks FIBF_READ on the inode it refreshes for the read. */
+        int32_t n = bfs_file_read_checked(f, buf, (uint32_t)len, FIBF_READ);
         if (n < 0) {
             res1 = -1;
-            res2 = Pfs4ToDosError((bfs_err_t)n);
+            res2 = n == BFS_ERR_PROTECTED ? ERROR_READ_PROTECTED
+                                          : Pfs4ToDosError((bfs_err_t)n);
         } else {
             res1 = n;
             res2 = 0;
