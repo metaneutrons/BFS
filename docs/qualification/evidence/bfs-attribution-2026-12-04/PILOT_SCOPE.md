@@ -2,7 +2,9 @@
 
 Fixed before execution, 4 December 2026. Retargeted the same evening from
 Cachy to a Lima VM on the Mac (see Host); the first version is commit
-`1c305770`. Nothing had been measured when the target changed.
+`1c305770`. Nothing had been measured when the target changed. Run 1 ended
+at its start 15; the section "Run 2" at the end was added afterwards and
+before any further measurement.
 
 The main session wants to close as much of the gap to PFS3 as possible without
 a format change and without ExAll. The gaps are those of the
@@ -149,3 +151,58 @@ A part is interpreted only if all its starts pass
 
 No production code, test, CI, merge, installation or issue change is part of
 this step. The report is `docs/qualification/bfs-attribution-2026-12-04.md`.
+
+## Run 2 (parts split and splitd)
+
+Added on the evening of 4 December, after run 1 ended and before anything
+further was measured.
+
+**What run 1 produced.** 14 of the 20 starts ran and passed the verifier:
+`rel` rounds 1 to 8, `deep` rounds 1 to 4 and `split` rounds 1 and 2. Start 15
+(`attr-split-3-bfs-first`) ran to the end, the guest wrote PASS, and the
+verifier for the split modes rejected it: `bfs.SEQ_READ_8M: read-only phase has
+nonzero NODE_CRC_WRITE_CALLS`. The record shows one commit (`TXN_COMMITS` 1,
+four node writes, three `CMD_UPDATE`) inside the read phase, whose work time
+was 398 ms against 197 ms and 235 ms in starts 13 and 14. The other phases of
+start 15 also took two to five times as long, for BFS and for PFS3 alike (40
+small creates 49.9 ms against 20.7 ms and 24.6 ms for BFS, 57.7 ms against
+12.9 ms for PFS3 in start 14). The handler commits delayed work on a timer, and
+a phase that runs twice as long gives that timer more room to expire inside
+it; why start 14, whose read phase also exceeded 200 ms, had no such commit is
+not established. The explanation that fits the slowdown is the host: the Mac is shared with other
+work, and a `ps` look after the failure (not during the start) showed an Xcode
+build service, four Gowin synthesis processes and a simulator service each at
+about 100 % CPU. That is inferred and not proven. The scope above says that a
+failed start stops the series; run 1 therefore stops here. Its parts `rel` and
+`deep` are complete and valid, its part `split` is incomplete and part `splitd`
+never ran.
+
+**Run 2** repeats parts `split` and `splitd` as new starts and nothing else.
+Handlers, guests, ROM, PFS3, configuration and the staged source stay as in run
+1 (the same workspace in the VM, the input hashes are checked again). Run script
+`run-profile-2.sh`, results in `results2/`. Eight slots in this order: `split`
+rounds 1 to 4, then `splitd` rounds 1 to 4, BFS first in rounds 1 and 3 and
+PFS3 first in rounds 2 and 4. New rules, all mechanical and independent of
+measured values:
+
+- A start that the emulator run or the verifier rejects is kept unchanged in
+  `results2/rejected/`, its message goes to `attempts.tsv`, and its slot is
+  attempted again with the same inputs, at most three attempts per slot. If a
+  slot fails three times the series stops and the part is reported as failed.
+  Only the accepted attempt of a slot is evaluated. The report names every
+  rejected attempt.
+- Before each attempt and after it, a fixed CPU workload (4 million loop
+  iterations of Python) is timed and recorded in `calibration.tsv`. An attempt
+  starts when its calibration is at most 1.5 times the best one of the run;
+  otherwise the script waits 15 s and measures again, at most 40 times, then it
+  starts anyway and says so. This documents the speed of the host and
+  reduces, but does not remove, the chance that a start is slowed down while it
+  runs.
+- The starts 13 and 14 of run 1 are kept as a record. They are not pooled with
+  run 2.
+- The reading rules above apply unchanged. In addition: the delayed commit of
+  the non-durable `split` mode lands in whichever phase happens to be running
+  when its timer expires, so the commit counts of that part are
+  placement-dependent, and the report says so wherever it uses them. The
+  commit counts of `splitd` are read as the stable ones.
+- The Mac stays shared. Nothing is done to the other processes on it.
