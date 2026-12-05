@@ -25,8 +25,11 @@
 #define BFS_DATA_RUN_SLOTS  4u
 #define BFS_DATA_RUN_BLOCKS 16u
 
+/* Members are used in alloc.c, outside header-only analysis. */
 typedef struct bfs_data_run {
+    // cppcheck-suppress unusedStructMember
     bfs_blk_t next;   /* the block the next contiguous append asks for */
+    // cppcheck-suppress unusedStructMember
     uint32_t count;   /* blocks held from next on; 0 marks a free slot */
 } bfs_data_run_t;
 
@@ -57,8 +60,10 @@ typedef struct bfs_freespace {
     bfs_err_t *recovery_state; /* sticky mounted-owner ownership error */
     uint64_t metadata_reuse_txn; /* volatile warmup; never persisted */
     uint32_t metadata_requests;
+    // cppcheck-suppress unusedStructMember
     bfs_data_run_t data_runs[BFS_DATA_RUN_SLOTS];
     uint32_t data_run_blocks;       /* sum of data_runs[].count */
+    // cppcheck-suppress unusedStructMember
     uint32_t data_run_victim;       /* slot replaced next when all are in use */
 } bfs_freespace_t;
 
@@ -70,11 +75,17 @@ static inline uint32_t bfs_freespace_free_blocks(const bfs_freespace_t *fs)
 
 /* What a commit needs to undo bfs_freespace_retire_data_runs. */
 typedef struct bfs_data_run_undo {
+    // cppcheck-suppress unusedStructMember
     bfs_data_run_t runs[BFS_DATA_RUN_SLOTS];
+    // cppcheck-suppress unusedStructMember
     bfs_blk_t displaced[BFS_DATA_RUN_SLOTS * BFS_DATA_RUN_BLOCKS];
+    // cppcheck-suppress unusedStructMember
     uint32_t blocks;
+    // cppcheck-suppress unusedStructMember
     uint32_t reserve_count;
+    // cppcheck-suppress unusedStructMember
     uint32_t moved;
+    // cppcheck-suppress unusedStructMember
     bool restorable;
 } bfs_data_run_undo_t;
 
