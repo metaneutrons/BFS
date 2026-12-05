@@ -389,6 +389,105 @@ static void test_batch_append_checks_scratch_capacity(void)
     teardown(fs);
 }
 
+/* ── Test: full-block writes skip the scratch buffer ───────── */
+
+#define SCRATCH_MARK 0xA5u
+
+static bool scratch_still_marked(const bfs_fs_t *fs)
+{
+    for (uint32_t i = 0; i < BLK_SIZE; i++)
+        if (fs->scratch[i] != SCRATCH_MARK) return false;
+    return true;
+}
+
+/* Write one full block at offset and check that it came from data directly
+ * (the scratch buffer keeps its mark) and reads back. */
+static void write_full_block_direct(bfs_fs_t *fs, bfs_file_t *file,
+                                    uint64_t offset, const uint8_t *data)
+{
+    uint8_t actual[BLK_SIZE];
+    TEST_ASSERT_EQ(bfs_file_seek(file, (int64_t)offset, BFS_SEEK_SET), (int64_t)offset);
+    memset(fs->scratch, SCRATCH_MARK, BLK_SIZE);
+    TEST_ASSERT_EQ(bfs_file_write(file, data, BLK_SIZE), BLK_SIZE);
+    TEST_ASSERT(scratch_still_marked(fs));
+    TEST_ASSERT_EQ(bfs_file_seek(file, (int64_t)offset, BFS_SEEK_SET), (int64_t)offset);
+    TEST_ASSERT_EQ(bfs_file_read(file, actual, BLK_SIZE), BLK_SIZE);
+    TEST_ASSERT_MEM_EQ(actual, data, BLK_SIZE);
+}
+
+static void check_full_block_writes(uint32_t options)
+{
+    bfs_fs_t *fs = setup_with_options(options);
+    uint32_t ino;
+    TEST_ASSERT_EQ(bfs_fs_create_file(fs, BFS_ROOT_INO, "full", 4, &ino), BFS_OK);
+    bfs_file_t file;
+    TEST_ASSERT_EQ(bfs_file_open(&file, fs, ino), BFS_OK);
+
+    uint8_t first[BLK_SIZE];
+    uint8_t second[BLK_SIZE];
+    for (uint32_t i = 0; i < BLK_SIZE; i++) {
+        first[i] = (uint8_t)(i * 7u + 1u);
+        second[i] = (uint8_t)(i * 13u + 5u);
+    }
+    write_full_block_direct(fs, &file, 0, first);           /* new mapping */
+    write_full_block_direct(fs, &file, BLK_SIZE, first);    /* new, appended */
+    write_full_block_direct(fs, &file, 0, second);          /* existing block */
+    TEST_ASSERT_EQ(file.size, 2u * BLK_SIZE);
+    TEST_ASSERT_EQ(bfs_fs_sync(fs), BFS_OK);
+
+    /* After a remount every block reads back, which also checks the CRCs
+     * computed from the caller's buffer when data checksums are on. */
+    bfs_bio_t *bio = fs->bio;
+    uint8_t actual[2u * BLK_SIZE];
+    TEST_ASSERT_EQ(bfs_fs_unmount(fs), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_mount(fs, bio), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_open(&file, fs, ino), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_read(&file, actual, sizeof(actual)), (int32_t)sizeof(actual));
+    TEST_ASSERT_MEM_EQ(actual, second, BLK_SIZE);
+    TEST_ASSERT_MEM_EQ(actual + BLK_SIZE, first, BLK_SIZE);
+    teardown(fs);
+}
+
+static void test_full_block_write_uses_caller_buffer(void)
+{
+    check_full_block_writes(0);
+}
+
+static void test_full_block_write_with_data_checksums(void)
+{
+    check_full_block_writes(BFS_OPT_DATA_CHECKSUMS);
+}
+
+/* A partial write into a new block zeroes the bytes before and after the
+ * chunk, whatever the scratch buffer held. */
+static void test_partial_new_block_zeroes_around_chunk(void)
+{
+    bfs_fs_t *fs = setup();
+    uint32_t ino;
+    TEST_ASSERT_EQ(bfs_fs_create_file(fs, BFS_ROOT_INO, "part", 4, &ino), BFS_OK);
+    bfs_file_t file;
+    TEST_ASSERT_EQ(bfs_file_open(&file, fs, ino), BFS_OK);
+
+    const uint8_t chunk[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    TEST_ASSERT_EQ(bfs_file_seek(&file, 100, BFS_SEEK_SET), 100);
+    memset(fs->scratch, SCRATCH_MARK, BLK_SIZE);
+    TEST_ASSERT_EQ(bfs_file_write(&file, chunk, sizeof(chunk)), (int32_t)sizeof(chunk));
+    /* Extend the size past the chunk inside the same block, so the bytes
+     * written after it become readable. */
+    TEST_ASSERT_EQ(bfs_file_seek(&file, 200, BFS_SEEK_SET), 200);
+    TEST_ASSERT_EQ(bfs_file_write(&file, chunk, 1), 1);
+
+    uint8_t actual[201];
+    uint8_t expected[201];
+    memset(expected, 0, sizeof(expected));
+    memcpy(expected + 100, chunk, sizeof(chunk));
+    expected[200] = chunk[0];
+    TEST_ASSERT_EQ(bfs_file_seek(&file, 0, BFS_SEEK_SET), 0);
+    TEST_ASSERT_EQ(bfs_file_read(&file, actual, sizeof(actual)), (int32_t)sizeof(actual));
+    TEST_ASSERT_MEM_EQ(actual, expected, sizeof(expected));
+    teardown(fs);
+}
+
 static void test_unlinked_open_file_lifetime_and_mount_recovery(void)
 {
     bfs_fs_t *fs = setup();
@@ -440,5 +539,8 @@ TEST_SUITE_BEGIN("File I/O")
     TEST_RUN(test_append_unaligned_eof_multiblock);
     TEST_RUN(test_checksum_append_uses_per_block_extents);
     TEST_RUN(test_batch_append_checks_scratch_capacity);
+    TEST_RUN(test_full_block_write_uses_caller_buffer);
+    TEST_RUN(test_full_block_write_with_data_checksums);
+    TEST_RUN(test_partial_new_block_zeroes_around_chunk);
     TEST_RUN(test_unlinked_open_file_lifetime_and_mount_recovery);
 TEST_SUITE_END()
