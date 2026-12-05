@@ -480,7 +480,7 @@ static void test_partial_new_block_zeroes_around_chunk(void)
     uint8_t actual[201];
     uint8_t expected[201];
     memset(expected, 0, sizeof(expected));
-    memcpy(expected + 100, chunk, sizeof(chunk));
+    for (uint32_t i = 0; i < sizeof(chunk); i++) expected[100 + i] = chunk[i];
     expected[200] = chunk[0];
     TEST_ASSERT_EQ(bfs_file_seek(&file, 0, BFS_SEEK_SET), 0);
     TEST_ASSERT_EQ(bfs_file_read(&file, actual, sizeof(actual)), (int32_t)sizeof(actual));
