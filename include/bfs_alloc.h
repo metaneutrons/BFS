@@ -18,6 +18,18 @@
 
 #define BFS_ALLOC_RESERVE_SIZE 128 /* pre-allocated reserve blocks */
 
+/* Data runs: a file that grows block by block takes its next blocks from the
+ * free tree in one step and keeps the rest here, so the following appends
+ * need no tree operation. The blocks stay out of the tree only in memory;
+ * every commit hands them back first, so no committed state lacks them. */
+#define BFS_DATA_RUN_SLOTS  4u
+#define BFS_DATA_RUN_BLOCKS 16u
+
+typedef struct bfs_data_run {
+    bfs_blk_t next;   /* the block the next contiguous append asks for */
+    uint32_t count;   /* blocks held from next on; 0 marks a free slot */
+} bfs_data_run_t;
+
 typedef struct bfs_freespace {
     bfs_btree_t tree;              /* the free space B+tree */
     bfs_allocator_t iface;         /* single-block allocator interface */
@@ -45,7 +57,38 @@ typedef struct bfs_freespace {
     bfs_err_t *recovery_state; /* sticky mounted-owner ownership error */
     uint64_t metadata_reuse_txn; /* volatile warmup; never persisted */
     uint32_t metadata_requests;
+    bfs_data_run_t data_runs[BFS_DATA_RUN_SLOTS];
+    uint32_t data_run_blocks;       /* sum of data_runs[].count */
+    uint32_t data_run_victim;       /* slot replaced next when all are in use */
 } bfs_freespace_t;
+
+/* Free blocks including those held in data runs. */
+static inline uint32_t bfs_freespace_free_blocks(const bfs_freespace_t *fs)
+{
+    return fs->total_free + fs->data_run_blocks;
+}
+
+/* What a commit needs to undo bfs_freespace_retire_data_runs. */
+typedef struct bfs_data_run_undo {
+    bfs_data_run_t runs[BFS_DATA_RUN_SLOTS];
+    bfs_blk_t displaced[BFS_DATA_RUN_SLOTS * BFS_DATA_RUN_BLOCKS];
+    uint32_t blocks;
+    uint32_t reserve_count;
+    uint32_t moved;
+    bool restorable;
+} bfs_data_run_undo_t;
+
+/* Commit: move every data run into the reserve, which the commit returns to
+ * the tree or folds into a sealed leaf, so it needs no deferred-free headroom.
+ * A run the reserve cannot take goes back to the tree directly, which makes
+ * the step final. */
+bfs_err_t bfs_freespace_retire_data_runs(bfs_freespace_t *fs,
+                                         bfs_data_run_undo_t *undo);
+
+/* A commit that fails before it seals puts the runs back, so the allocator is
+ * as it was. Does nothing once the reserve has changed in between. */
+void bfs_freespace_restore_data_runs(bfs_freespace_t *fs,
+                                     const bfs_data_run_undo_t *undo);
 
 /* Initialize the free space allocator. free_tree_root is the root of
  * an existing free space B+tree (from superblock), or BFS_BLK_NULL

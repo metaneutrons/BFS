@@ -533,6 +533,10 @@ static void scan(check_state_t *state)
         mark(state, bfs_be32(superblock->emergency_pool[index]), 2);
     for (uint32_t index = 0; index < fs->freespace.reserve_count; index++)
         mark(state, fs->freespace.reserve[index], 2);
+    for (uint32_t index = 0; index < BFS_DATA_RUN_SLOTS; index++) {
+        const bfs_data_run_t *run = &fs->freespace.data_runs[index];
+        if (run->count != 0) mark_range(state, run->next, run->count, 2, false);
+    }
 
     if (bfs_btree_walk_nodes(&fs->freespace.tree, node_cb, state) != BFS_OK)
         check_error(state);

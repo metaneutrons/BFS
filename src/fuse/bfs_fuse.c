@@ -722,8 +722,8 @@ static void bfs_fuse_statfs(fuse_req_t request, fuse_ino_t inode)
     st.f_bsize = ctx->fs.bio->block_size;
     st.f_frsize = ctx->fs.bio->block_size;
     st.f_blocks = ctx->fs.bio->block_count;
-    st.f_bfree = ctx->fs.freespace.total_free;
-    st.f_bavail = ctx->fs.freespace.total_free;
+    st.f_bfree = bfs_freespace_free_blocks(&ctx->fs.freespace);
+    st.f_bavail = bfs_freespace_free_blocks(&ctx->fs.freespace);
     st.f_files = ctx->fs.next_ino - 1u;
     st.f_ffree = 0;
     /* The longest name a directory can list; the mount may refuse shorter
