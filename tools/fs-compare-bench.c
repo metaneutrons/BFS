@@ -13,6 +13,13 @@
 #include "write_probe.h"
 #include "fs-compare-split.h"
 
+/* Packet arguments are pointer-sized on 64-bit AROS. */
+#ifdef BFS_AROS
+#define PACKET_ARG(pointer) ((SIPTR)(pointer))
+#else
+#define PACKET_ARG(pointer) ((LONG)(pointer))
+#endif
+
 #define SMALL_COUNT 40
 #define SMALL_BYTES 1024
 #define BUFFER_BYTES 65536
@@ -174,7 +181,7 @@ static BOOL perf_read(const char *drive, bfs_perf_probe_snapshot_t *snapshot)
     if (!port) return FALSE;
     snapshot->version = 0;
     snapshot->size = 0;
-    if (!DoPkt(port, BFS_ACTION_PERF_READ, (LONG)snapshot,
+    if (!DoPkt(port, BFS_ACTION_PERF_READ, PACKET_ARG(snapshot),
                (LONG)sizeof(*snapshot), 0, 0, 0)) return FALSE;
     return snapshot->version == BFS_PERF_PROBE_VERSION &&
            snapshot->size == (ULONG)sizeof(*snapshot);
@@ -187,7 +194,7 @@ static BOOL write_probe_read(const char *drive, bfs_write_probe_snapshot_t *snap
     if (!port) return FALSE;
     snapshot->version = 0;
     snapshot->size = 0;
-    return DoPkt(port, BFS_ACTION_PERF_WRITE_READ, (LONG)snapshot,
+    return DoPkt(port, BFS_ACTION_PERF_WRITE_READ, PACKET_ARG(snapshot),
                  (LONG)sizeof(*snapshot), 0, 0, 0) != 0 &&
            snapshot->version == BFS_WRITE_PROBE_VERSION &&
            snapshot->size == (ULONG)sizeof(*snapshot) &&
