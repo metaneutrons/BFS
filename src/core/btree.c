@@ -1844,10 +1844,10 @@ static bfs_err_t leaf_split(bfs_btree_t *tree, btree_mutation_t *mutation,
     node_init(tree, right_buf, BFS_BTNODE_LEAF);
 
     uint32_t right_count = n - mid;
-    for (uint32_t i = 0; i < right_count; i++) {
-        memcpy(node_key(tree, right_buf, i), node_key(tree, buf, mid + i), ks);
-        memcpy(leaf_val(tree, right_buf, i), leaf_val(tree, buf, mid + i), vs);
-    }
+    /* Bounds: right_count = n - mid entries of a validated node (n is at most
+     * its capacity); both buffers are whole nodes of this tree. */
+    memcpy(node_key(tree, right_buf, 0), node_key(tree, buf, mid), right_count * ks); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    memcpy(leaf_val(tree, right_buf, 0), leaf_val(tree, buf, mid), right_count * vs); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
     hdr_of(right_buf)->num_keys = bfs_be32(right_count);
     hdr_of(right_buf)->right_sibling = hdr_of(buf)->right_sibling;
 
@@ -1889,12 +1889,13 @@ static bfs_err_t internal_split(bfs_btree_t *tree, btree_mutation_t *mutation,
     memcpy(result->median_key, node_key(tree, buf, mid), ks);
 
     uint32_t right_count = n - mid - 1;
-    for (uint32_t i = 0; i < right_count; i++)
-        memcpy(node_key(tree, right_buf, i), node_key(tree, buf, mid + 1 + i), ks);
+    /* Bounds: right_count keys and right_count + 1 children of a validated
+     * node; both buffers are whole nodes of this tree. */
+    memcpy(node_key(tree, right_buf, 0), node_key(tree, buf, mid + 1), right_count * ks); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
     hdr_of(right_buf)->num_keys = bfs_be32(right_count);
 
-    for (uint32_t i = 0; i <= right_count; i++)
-        set_child(tree, right_buf, i, get_child(tree, buf, mid + 1 + i));
+    memcpy(internal_child_ptr(tree, right_buf, 0), internal_child_ptr(tree, buf, mid + 1), /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+           (right_count + 1u) * sizeof(uint32_t));
 
     hdr_of(buf)->num_keys = bfs_be32(mid);
 
@@ -3069,10 +3070,8 @@ bfs_err_t bfs_btree_delete(bfs_btree_t *tree, const void *key)
                 uint32_t sn = num_keys(sib_buf);
                 uint32_t ln = num_keys(leaf);
                 /* Shift leaf entries right */
-                for (uint32_t i = ln; i > 0; i--) {
-                    memcpy(node_key(tree, leaf, i), node_key(tree, leaf, i - 1), ks);
-                    memcpy(leaf_val(tree, leaf, i), leaf_val(tree, leaf, i - 1), vs);
-                }
+                memmove(node_key(tree, leaf, 1), node_key(tree, leaf, 0), ln * ks);
+                memmove(leaf_val(tree, leaf, 1), leaf_val(tree, leaf, 0), ln * vs);
                 memcpy(node_key(tree, leaf, 0), node_key(tree, sib_buf, sn - 1), ks);
                 memcpy(leaf_val(tree, leaf, 0), leaf_val(tree, sib_buf, sn - 1), vs);
                 hdr_of(leaf)->num_keys = bfs_be32(ln + 1);
@@ -3098,10 +3097,10 @@ bfs_err_t bfs_btree_delete(bfs_btree_t *tree, const void *key)
             {
                 uint32_t ln = num_keys(leaf);
                 uint32_t sn = num_keys(sib_buf);
-                for (uint32_t i = 0; i < sn; i++) {
-                    memcpy(node_key(tree, leaf, ln + i), node_key(tree, sib_buf, i), ks);
-                    memcpy(leaf_val(tree, leaf, ln + i), leaf_val(tree, sib_buf, i), vs);
-                }
+                /* Bounds: both leaves are underfull or minimal, so ln + sn fits
+                 * the leaf capacity; both buffers are whole nodes. */
+                memcpy(node_key(tree, leaf, ln), node_key(tree, sib_buf, 0), sn * ks); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+                memcpy(leaf_val(tree, leaf, ln), leaf_val(tree, sib_buf, 0), sn * vs); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
                 hdr_of(leaf)->num_keys = bfs_be32(ln + sn);
                 hdr_of(leaf)->right_sibling = hdr_of(sib_buf)->right_sibling;
                 rc = mutation_retire(&mutation, sib_blk, sib_buf);
@@ -3117,10 +3116,9 @@ bfs_err_t bfs_btree_delete(bfs_btree_t *tree, const void *key)
             {
                 uint32_t sn = num_keys(sib_buf);
                 uint32_t ln = num_keys(leaf);
-                for (uint32_t i = 0; i < ln; i++) {
-                    memcpy(node_key(tree, sib_buf, sn + i), node_key(tree, leaf, i), ks);
-                    memcpy(leaf_val(tree, sib_buf, sn + i), leaf_val(tree, leaf, i), vs);
-                }
+                /* Bounds: as for the merge into the current leaf. */
+                memcpy(node_key(tree, sib_buf, sn), node_key(tree, leaf, 0), ln * ks); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+                memcpy(leaf_val(tree, sib_buf, sn), leaf_val(tree, leaf, 0), ln * vs); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
                 hdr_of(sib_buf)->num_keys = bfs_be32(sn + ln);
                 hdr_of(sib_buf)->right_sibling = hdr_of(leaf)->right_sibling;
                 rc = mutation_retire(&mutation, path[depth].blk, leaf);
