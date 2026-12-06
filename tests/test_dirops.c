@@ -362,6 +362,69 @@ static void test_checked_rmdir_checks_protection_before_emptiness(void)
     teardown(fs);
 }
 
+typedef struct {
+    uint32_t calls;
+    uint32_t ino;
+    uint32_t type;
+    bfs_err_t result;
+} guard_probe_t;
+
+static bfs_err_t probe_guard(void *ctx, uint32_t ino, uint32_t type)
+{
+    guard_probe_t *probe = ctx;
+    probe->calls++;
+    probe->ino = ino;
+    probe->type = type;
+    return probe->result;
+}
+
+static void test_delete_object_guards_and_dispatches_by_type(void)
+{
+    bfs_fs_t *fs = setup();
+    uint32_t file, dir, child, found, type;
+    TEST_ASSERT_EQ(bfs_fs_create_file(fs, BFS_ROOT_INO, "f", 1, &file), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_mkdir(fs, BFS_ROOT_INO, "d", 1, &dir), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_create_file(fs, dir, "c", 1, &child), BFS_OK);
+
+    /* A refusing guard sees the entry, and its result stops the delete. */
+    guard_probe_t probe = { 0, 0, 0, BFS_ERR_AGAIN };
+    TEST_ASSERT_EQ(bfs_fs_delete_object_checked(fs, BFS_ROOT_INO, "f", 1, 0,
+                                                probe_guard, &probe), BFS_ERR_AGAIN);
+    TEST_ASSERT_EQ(probe.calls, 1u);
+    TEST_ASSERT_EQ(probe.ino, file);
+    TEST_ASSERT_EQ(probe.type, (uint32_t)BFS_INODE_FILE);
+    TEST_ASSERT_EQ(bfs_dir_lookup(&fs->dir_tree, BFS_ROOT_INO, "f", 1, &found, &type),
+                   BFS_OK);
+
+    /* A missing name never reaches the guard. */
+    probe.calls = 0;
+    TEST_ASSERT_EQ(bfs_fs_delete_object_checked(fs, BFS_ROOT_INO, "x", 1, 0,
+                                                probe_guard, &probe), BFS_ERR_NOTFOUND);
+    TEST_ASSERT_EQ(probe.calls, 0u);
+
+    /* Protection and emptiness apply as in the separate calls. */
+    probe.result = BFS_OK;
+    set_protection(fs, file, TEST_DENY);
+    TEST_ASSERT_EQ(bfs_fs_delete_object_checked(fs, BFS_ROOT_INO, "f", 1, TEST_DENY,
+                                                probe_guard, &probe), BFS_ERR_PROTECTED);
+    TEST_ASSERT_EQ(bfs_fs_delete_object_checked(fs, BFS_ROOT_INO, "d", 1, 0,
+                                                probe_guard, &probe), BFS_ERR_NOTEMPTY);
+    TEST_ASSERT_EQ(probe.type, (uint32_t)BFS_INODE_DIR);
+
+    TEST_ASSERT_EQ(bfs_fs_delete_object_checked(fs, dir, "c", 1, 0, NULL, NULL), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_delete_object_checked(fs, BFS_ROOT_INO, "d", 1, TEST_DENY,
+                                                probe_guard, &probe), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_delete_object_checked(fs, BFS_ROOT_INO, "f", 1, 0x2u,
+                                                probe_guard, &probe), BFS_OK);
+    TEST_ASSERT_EQ(bfs_dir_lookup(&fs->dir_tree, BFS_ROOT_INO, "d", 1, &found, &type),
+                   BFS_ERR_NOTFOUND);
+    TEST_ASSERT_EQ(bfs_dir_lookup(&fs->dir_tree, BFS_ROOT_INO, "f", 1, &found, &type),
+                   BFS_ERR_NOTFOUND);
+    TEST_ASSERT_EQ(bfs_inode_read(&fs->inode_tree, dir, &(bfs_inode_t){0}),
+                   BFS_ERR_NOTFOUND);
+    teardown(fs);
+}
+
 TEST_SUITE_BEGIN("Directory Operations")
     TEST_RUN(test_create_file);
     TEST_RUN(test_mkdir);
@@ -374,4 +437,5 @@ TEST_SUITE_BEGIN("Directory Operations")
     TEST_RUN(test_scan_while_deleting);
     TEST_RUN(test_checked_delete_refuses_protected_file);
     TEST_RUN(test_checked_rmdir_checks_protection_before_emptiness);
+    TEST_RUN(test_delete_object_guards_and_dispatches_by_type);
 TEST_SUITE_END()

@@ -212,6 +212,18 @@ bfs_err_t bfs_fs_rmdir_checked(bfs_fs_t *fs, uint32_t parent_ino,
                                const char *name, uint8_t name_len,
                                uint32_t protection_deny);
 
+/* Called with the entry a delete found, before anything changes; any result
+ * other than BFS_OK stops the delete and is returned unchanged. */
+typedef bfs_err_t (*bfs_fs_delete_guard_fn)(void *ctx, uint32_t ino, uint32_t type);
+
+/* Delete a file or an empty directory with one name lookup: as
+ * bfs_fs_delete_file_checked or bfs_fs_rmdir_checked by the entry's type,
+ * after guard (may be NULL) has accepted the entry. */
+bfs_err_t bfs_fs_delete_object_checked(bfs_fs_t *fs, uint32_t parent_ino,
+                                       const char *name, uint8_t name_len,
+                                       uint32_t protection_deny,
+                                       bfs_fs_delete_guard_fn guard, void *ctx);
+
 /* Rename/move a directory entry. */
 bfs_err_t bfs_fs_rename(bfs_fs_t *fs,
                           uint32_t old_parent, const char *old_name, uint8_t old_len,
