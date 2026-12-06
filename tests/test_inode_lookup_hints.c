@@ -277,6 +277,8 @@ static void test_distinct_key_range_hit_skips_root_traversal(void)
     uint32_t inos[FILE_COUNT];
     TEST_ASSERT(make_many_files(&fixture, FILE_COUNT, inos));
     TEST_ASSERT(fixture.fs->inode_tree.height > 1);
+    /* New inodes start pending; reads must reach the tree. */
+    TEST_ASSERT_EQ(bfs_inode_flush_pending(&fixture.fs->inode_tree), BFS_OK);
     bfs_btree_key_hint_cache_reset(&fixture.fs->inode_key_hints);
     fixture.fs->inode_tree.hint_leaf = BFS_BLK_NULL;
 
@@ -356,6 +358,8 @@ static void test_sparse_range_uses_checked_search_and_misses_fall_back(void)
     TEST_ASSERT(make_many_files(&fixture, FILE_COUNT, inos));
     TEST_ASSERT_EQ(bfs_fs_delete_file(fixture.fs, BFS_ROOT_INO,
                                       "hint001", 7), BFS_OK);
+    /* New inodes start pending; reads must reach the tree. */
+    TEST_ASSERT_EQ(bfs_inode_flush_pending(&fixture.fs->inode_tree), BFS_OK);
     bfs_btree_key_hint_cache_reset(&fixture.fs->inode_key_hints);
     fixture.fs->inode_tree.hint_leaf = BFS_BLK_NULL;
 
@@ -452,6 +456,9 @@ static void test_owned_leaf_update_and_later_cow_return_current_inode(void)
     TEST_ASSERT_EQ(bfs_fs_create_file(fixture.fs, BFS_ROOT_INO,
                                       "owned", 5, &ino), BFS_OK);
     bfs_btree_t *tree = &fixture.fs->inode_tree;
+    /* The new inode starts pending; the read below must reach the leaf,
+     * which stays owned by this transaction. */
+    TEST_ASSERT_EQ(bfs_inode_flush_pending(tree), BFS_OK);
     bfs_blk_t owned_root = tree->root;
     uint32_t owned_generation = tree->generation;
     bfs_inode_t inode;

@@ -454,10 +454,10 @@ static void test_write_sidecar_real_growth_counts_and_data(void)
     for (uint32_t index = 0; index < 256u; index++)
         TEST_ASSERT_EQ(bfs_file_write(&file, data, sizeof(data)), (int32_t)sizeof(data));
     /* The host calls the shared core directly: no Amiga protection packet.
-     * Inode write-back writes the tree on the first publication of the
-     * transaction only; the commit writes the pending copy. */
+     * The inode was created in this transaction, so it is pending from the
+     * start and no write reaches the tree; the commit writes the copy. */
     TEST_ASSERT_EQ(bfs_write_probe_counters.inode_read_calls, 256u);
-    TEST_ASSERT_EQ(bfs_write_probe_counters.inode_write_calls, 1u);
+    TEST_ASSERT_EQ(bfs_write_probe_counters.inode_write_calls, 0u);
     TEST_ASSERT_EQ(bfs_write_probe_counters.extent_map_calls, 256u);
     TEST_ASSERT_EQ(bfs_write_probe_counters.freespace_goal_calls, 256u);
     TEST_ASSERT_EQ(bfs_write_probe_counters.inode_read_calls,
@@ -466,13 +466,14 @@ static void test_write_sidecar_real_growth_counts_and_data(void)
                    bfs_perf_probe_counters.extent_map_calls);
 #define BFS_TEST_WRITE_ALL_CALL(upper, lower) \
     TEST_ASSERT_EQ(bfs_write_probe_counters.lower##_samples, bfs_write_probe_counters.lower##_calls); \
-    TEST_ASSERT(bfs_write_probe_counters.lower##_sample_ticks > 0);
+    TEST_ASSERT(bfs_write_probe_counters.lower##_calls == 0 || \
+                bfs_write_probe_counters.lower##_sample_ticks > 0);
     BFS_WRITE_PROBE_SCOPES(BFS_TEST_WRITE_ALL_CALL)
 #undef BFS_TEST_WRITE_ALL_CALL
     TEST_ASSERT_EQ(file.extents.inline_length, 256u);
     TEST_ASSERT_EQ(file.extents.tree.root, BFS_BLK_NULL);
     TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
-    TEST_ASSERT_EQ(bfs_write_probe_counters.inode_write_calls, 2u);
+    TEST_ASSERT_EQ(bfs_write_probe_counters.inode_write_calls, 1u);
 
     /* Sorted reads, as ExAll makes them, count in the sidecar like single
      * reads, so the two inode read counters stay equal. */

@@ -25,7 +25,8 @@ change first.
 
 ## Design
 
-The live inode tree carries a table of eight pending inodes
+The live inode tree carries a table of pending inodes (eight in v1, 64 since
+the creation change below)
 (`bfs_inode_pending_t` in `include/bfs_inode.h`, attached through
 `tree->inode_pending`; snapshot views have none):
 
@@ -51,7 +52,7 @@ The live inode tree carries a table of eight pending inodes
   drops them, also when it fails early. Snapshot creation commits before its
   walk; the unlinked scan runs at mount, before any publication.
 - When all slots hold newer copies, a publication of another inode writes the
-  tree directly, as before.
+  tree directly, as before. (Changed by the creation change below.)
 
 A pending inode is not a cache of disk state. It is the current state of the
 open transaction, like a dirty B+tree node in the cache, and exists only until
@@ -84,3 +85,35 @@ One inode search and one inode tree update fewer per Write packet after the
 first in each transaction. Files written with one packet are unchanged. The
 bound puts appends at 0.72–0.77 of the previous time; the allocation of each
 new block, the other large part of the write path, is unchanged.
+
+## Creation and a full table (6 December 2026)
+
+A file created in the transaction now starts with a clean copy:
+`fs_create_file_unlocked` publishes the new inode with `bfs_inode_publish`,
+which inserts it into the tree as before and records the copy. The first
+write to the file then replaces only the copy, so a file written with one
+packet no longer writes the inode tree twice in one transaction.
+
+This alone made one case worse. On the Amiga the delayed commit groups many
+small files into one transaction, and each of them now leaves a newer copy
+behind, where before it left a clean one that could be replaced. With eight
+slots the table filled with newer copies, and a large file written after
+them found no slot: in the emulator, its 128 Write packets wrote the inode
+tree 129 times instead of twice, and the 8 MiB write took 33 % longer.
+Raising the slot count only moves that limit. So `pending_take` now writes
+one newer copy back, in turn, when no slot is free or clean; that write needs
+no deferred-free headroom for the same reason as the flush at commit. A new
+inode then costs at most what it cost before the table existed, and the table
+has 64 slots (72 bytes each), so the 40 files of the compare workload fit.
+
+`test_dirty_table_makes_room_for_a_new_file` fills the table with newer
+copies and checks that a later file still stays pending; it fails without the
+write-back.
+
+Measurement on arch-build (FS-UAE, A1200/68040), 16 interleaved compare runs,
+median BFS/PFS3 ratio, main aabb2212 against this change: small create 1.80 →
+1.59, small read 1.29 → 1.09, small delete 1.70 → 1.58; sequential write
+0.69 → 0.70, lookup 0.89 → 0.88, the other phases within ±0.03. The small
+read gain comes from the same transaction: the compare workload reads the
+files before the commit timer fires, so their inodes are still pending. Reads
+long after creation do not change.

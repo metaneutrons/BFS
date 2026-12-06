@@ -68,9 +68,12 @@ bfs_err_t bfs_inode_delete(bfs_btree_t *tree, uint32_t ino);
  * the same transaction only replace the pending copy. Every read returns the
  * pending copy, every other write or delete of the inode replaces it in the
  * tree and then drops it, and bfs_inode_flush_pending writes the pending
- * copies before the transaction commits. Snapshot views have no table.
+ * copies before the transaction commits. A file created in the transaction
+ * starts with a copy, so its first write does not write the tree either.
+ * When every slot holds a newer copy, the next new inode writes one of them
+ * back, in turn, and takes its slot. Snapshot views have no table.
  */
-#define BFS_INODE_PENDING_SLOTS 8
+#define BFS_INODE_PENDING_SLOTS 64
 
 typedef struct {
     // cppcheck-suppress unusedStructMember
@@ -88,6 +91,8 @@ typedef struct bfs_inode_pending {
     uint32_t used;    /* occupied slots; reads skip the table when 0 */
     // cppcheck-suppress unusedStructMember
     uint32_t version; /* changes with every change of a slot */
+    // cppcheck-suppress unusedStructMember
+    uint32_t victim;  /* slot written back next when all hold newer copies */
     // cppcheck-suppress unusedStructMember
     bfs_inode_pending_slot_t slot[BFS_INODE_PENDING_SLOTS];
 } bfs_inode_pending_t;
