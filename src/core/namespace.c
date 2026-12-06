@@ -290,61 +290,61 @@ static bfs_err_t fs_mkdir_unlocked(bfs_fs_t *fs, uint32_t parent_ino, const char
     return BFS_OK;
 }
 
-static bfs_err_t fs_delete_file_unlocked(bfs_fs_t *fs, uint32_t parent_ino,
-                                         const char *name, uint8_t name_len,
-                                         bool preserve_final_link,
-                                         uint32_t *orphan_ino_out)
+/* A protection word with any bit of deny set refuses the removal before
+ * anything changes; 0 checks nothing. */
+static bfs_err_t fs_check_protection(const bfs_inode_t *inode, uint32_t deny)
 {
-    uint32_t ino, type;
-    bfs_dir_pos_t pos;
-    bfs_err_t err = bfs_dir_lookup_pos(&fs->dir_tree, parent_ino, name, name_len,
-                                       &ino, &type, &pos);
+    return (bfs_be32(inode->protection) & deny) != 0 ? BFS_ERR_PROTECTED : BFS_OK;
+}
+
+/* Read the inode a directory entry names, for its removal. */
+static bfs_err_t fs_read_for_removal(bfs_fs_t *fs, uint32_t ino, uint32_t deny,
+                                     bfs_inode_t *inode)
+{
+    bfs_err_t err = bfs_inode_read(&fs->inode_tree, ino, inode);
+    if (err != BFS_OK) return err == BFS_ERR_NOTFOUND ? BFS_ERR_CORRUPT : err;
+    return fs_check_protection(inode, deny);
+}
+
+/* Remove one name of an inode that outlives it: a further hard link keeps
+ * it with one link less, the final link of an open file keeps it as an
+ * orphan with link count 0. The inode write is undone if the removal fails. */
+static bfs_err_t fs_remove_name_keep_inode(bfs_fs_t *fs, uint32_t parent_ino,
+                                           const char *name, uint8_t name_len,
+                                           uint32_t ino, bfs_inode_t *inode)
+{
+    uint32_t lc = bfs_be32(inode->link_count);
+    inode->link_count = bfs_be32(lc - 1);
+    bfs_err_t err = lc > 1 ? bfs_inode_write(&fs->inode_tree, ino, inode)
+                           : bfs_inode_write_unlinked(&fs->inode_tree, ino, inode);
     if (err != BFS_OK) return err;
-    if (type == BFS_INODE_DIR) return BFS_ERR_INVAL;
-    bfs_inode_t inode;
-    err = bfs_inode_read(&fs->inode_tree, ino, &inode);
-    if (err != BFS_OK)
-        return err == BFS_ERR_NOTFOUND ? BFS_ERR_CORRUPT : err;
-
-    uint32_t lc = bfs_be32(inode.link_count);
-    if (lc == 0) return BFS_ERR_CORRUPT;
-    if (orphan_ino_out) *orphan_ino_out = 0;
-    if (lc > 1) {
-        inode.link_count = bfs_be32(lc - 1);
-        err = bfs_inode_write(&fs->inode_tree, ino, &inode);
-        if (err != BFS_OK) return err;
-        err = bfs_dir_remove(&fs->dir_tree, parent_ino, name, name_len);
-        if (err != BFS_OK) {
-            inode.link_count = bfs_be32(lc);
-            bfs_err_t rollback_err = bfs_inode_write(&fs->inode_tree, ino, &inode);
-            return fs_cleanup_result(fs, err, rollback_err);
-        }
-        return BFS_OK;
+    err = bfs_dir_remove(&fs->dir_tree, parent_ino, name, name_len);
+    if (err != BFS_OK) {
+        inode->link_count = bfs_be32(lc);
+        bfs_err_t rollback_err = bfs_inode_write(&fs->inode_tree, ino, inode);
+        return fs_cleanup_result(fs, err, rollback_err);
     }
+    return BFS_OK;
+}
 
-    if (preserve_final_link) {
-        inode.link_count = bfs_be32(0);
-        err = bfs_inode_write_unlinked(&fs->inode_tree, ino, &inode);
-        if (err != BFS_OK) return err;
-        err = bfs_dir_remove(&fs->dir_tree, parent_ino, name, name_len);
-        if (err != BFS_OK) {
-            inode.link_count = bfs_be32(1);
-            bfs_err_t rollback_err = bfs_inode_write(&fs->inode_tree, ino, &inode);
-            return fs_cleanup_result(fs, err, rollback_err);
-        }
-        if (orphan_ino_out) *orphan_ino_out = ino;
-        return BFS_OK;
-    }
-
+/* Remove the last name of a file together with its inode, comment and data
+ * blocks; a failure after the name is gone puts the name back. */
+static bfs_err_t fs_delete_final_link(bfs_fs_t *fs, uint32_t parent_ino,
+                                      const char *name, uint8_t name_len,
+                                      uint32_t ino, uint32_t type,
+                                      const bfs_dir_pos_t *pos,
+                                      const bfs_inode_t *inode)
+{
+    bfs_err_t err;
     fs_delete_blocks_t blocks = {0};
-    err = fs_collect_extent_tree_for_delete(fs, &inode, &blocks);
+    err = fs_collect_extent_tree_for_delete(fs, inode, &blocks);
     if (err != BFS_OK) {
         fs_delete_blocks_destroy(&blocks);
         return err;
     }
 
     comment_key_ctx_t comment;
-    err = fs_find_comment_unlocked(fs, &inode, ino, &comment);
+    err = fs_find_comment_unlocked(fs, inode, ino, &comment);
     if (err != BFS_OK) goto delete_out;
     if (comment.found) {
         err = bfs_dir_comment_remove(&fs->dir_tree, ino);
@@ -359,7 +359,7 @@ static bfs_err_t fs_delete_file_unlocked(bfs_fs_t *fs, uint32_t parent_ino,
     err = bfs_inode_delete(&fs->inode_tree, ino);
     if (err != BFS_OK) {
         bfs_err_t rollback_err = bfs_dir_insert_at(&fs->dir_tree, parent_ino, name,
-                                                   name_len, ino, type, &pos);
+                                                   name_len, ino, type, pos);
         bfs_err_t comment_err = fs_restore_comment(fs, ino, &comment);
         if (rollback_err == BFS_OK) rollback_err = comment_err;
         err = fs_cleanup_result(fs, err, rollback_err);
@@ -370,6 +370,34 @@ static bfs_err_t fs_delete_file_unlocked(bfs_fs_t *fs, uint32_t parent_ino,
 delete_out:
     fs_delete_blocks_destroy(&blocks);
     return err;
+}
+
+static bfs_err_t fs_delete_file_unlocked(bfs_fs_t *fs, uint32_t parent_ino,
+                                         const char *name, uint8_t name_len,
+                                         bool preserve_final_link,
+                                         uint32_t protection_deny,
+                                         uint32_t *orphan_ino_out)
+{
+    uint32_t ino, type;
+    bfs_dir_pos_t pos;
+    bfs_err_t err = bfs_dir_lookup_pos(&fs->dir_tree, parent_ino, name, name_len,
+                                       &ino, &type, &pos);
+    if (err != BFS_OK) return err;
+    if (type == BFS_INODE_DIR) return BFS_ERR_INVAL;
+    bfs_inode_t inode;
+    err = fs_read_for_removal(fs, ino, protection_deny, &inode);
+    if (err != BFS_OK) return err;
+
+    uint32_t lc = bfs_be32(inode.link_count);
+    if (lc == 0) return BFS_ERR_CORRUPT;
+    if (orphan_ino_out) *orphan_ino_out = 0;
+    if (lc > 1 || preserve_final_link) {
+        err = fs_remove_name_keep_inode(fs, parent_ino, name, name_len, ino, &inode);
+        if (err == BFS_OK && lc == 1 && orphan_ino_out) *orphan_ino_out = ino;
+        return err;
+    }
+
+    return fs_delete_final_link(fs, parent_ino, name, name_len, ino, type, &pos, &inode);
 }
 
 static bfs_err_t fs_reap_unlinked_file_unlocked(bfs_fs_t *fs, uint32_t ino)
@@ -468,7 +496,29 @@ static bool empty_check_cb(const char *n, uint8_t nl, uint32_t ino, uint32_t t, 
     return false;
 }
 
-static bfs_err_t fs_rmdir_unlocked(bfs_fs_t *fs, uint32_t parent_ino, const char *name, uint8_t name_len)
+static bfs_err_t fs_require_empty_dir(bfs_fs_t *fs, uint32_t dir_ino)
+{
+    empty_check_t ec = {0};
+    bfs_err_t err = bfs_dir_scan(&fs->dir_tree, dir_ino, empty_check_cb, &ec);
+    if (err != BFS_OK) return err;
+    return ec.count > 0 ? BFS_ERR_NOTEMPTY : BFS_OK;
+}
+
+/* Put back the ".." record and the comment of a directory whose removal
+ * failed; returns the first rollback error. */
+static bfs_err_t fs_restore_dir_links(bfs_fs_t *fs, uint32_t dir_ino, uint32_t parent_ino,
+                                      bool removed_dotdot,
+                                      const comment_key_ctx_t *comment)
+{
+    bfs_err_t err = removed_dotdot
+                        ? bfs_dir_parent_insert(&fs->dir_tree, dir_ino, parent_ino)
+                        : BFS_OK;
+    bfs_err_t comment_err = fs_restore_comment(fs, dir_ino, comment);
+    return err != BFS_OK ? err : comment_err;
+}
+
+static bfs_err_t fs_rmdir_unlocked(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
+                                   uint8_t name_len, uint32_t protection_deny)
 {
     bfs_err_t err = fs_require_dir(fs, parent_ino);
     if (err != BFS_OK) return err;
@@ -479,14 +529,12 @@ static bfs_err_t fs_rmdir_unlocked(bfs_fs_t *fs, uint32_t parent_ino, const char
                              &type, &pos);
     if (err != BFS_OK) return err;
     if (type != BFS_INODE_DIR) return BFS_ERR_INVAL;
-    empty_check_t ec = {0};
-    err = bfs_dir_scan(&fs->dir_tree, dir_ino, empty_check_cb, &ec);
-    if (err != BFS_OK) return err;
-    if (ec.count > 0) return BFS_ERR_NOTEMPTY;
-
+    /* Protection is checked before emptiness, as the handler did. */
     bfs_inode_t dir_inode;
-    err = bfs_inode_read(&fs->inode_tree, dir_ino, &dir_inode);
-    if (err != BFS_OK) return err == BFS_ERR_NOTFOUND ? BFS_ERR_CORRUPT : err;
+    err = fs_read_for_removal(fs, dir_ino, protection_deny, &dir_inode);
+    if (err != BFS_OK) return err;
+    err = fs_require_empty_dir(fs, dir_ino);
+    if (err != BFS_OK) return err;
     comment_key_ctx_t comment;
     err = fs_find_comment_unlocked(fs, &dir_inode, dir_ino, &comment);
     if (err != BFS_OK) return err;
@@ -504,12 +552,9 @@ static bfs_err_t fs_rmdir_unlocked(bfs_fs_t *fs, uint32_t parent_ino, const char
     err = bfs_dir_remove(&fs->dir_tree, parent_ino, name, name_len);
     if (err != BFS_OK) {
         fs_latch_dir_retirement_error(fs);
-        bfs_err_t rollback_err = BFS_OK;
-        if (removed_dotdot)
-            rollback_err = bfs_dir_parent_insert(&fs->dir_tree, dir_ino, parent_ino);
-        bfs_err_t comment_err = fs_restore_comment(fs, dir_ino, &comment);
-        if (rollback_err == BFS_OK) rollback_err = comment_err;
-        return fs_cleanup_result(fs, err, rollback_err);
+        return fs_cleanup_result(fs, err,
+                                 fs_restore_dir_links(fs, dir_ino, parent_ino,
+                                                      removed_dotdot, &comment));
     }
 
     err = bfs_inode_delete(&fs->inode_tree, dir_ino);
@@ -517,13 +562,9 @@ static bfs_err_t fs_rmdir_unlocked(bfs_fs_t *fs, uint32_t parent_ino, const char
         bfs_err_t rollback_err = bfs_dir_insert_at(&fs->dir_tree, parent_ino, name,
                                                    name_len, dir_ino, BFS_INODE_DIR,
                                                    &pos);
-        if (removed_dotdot) {
-            bfs_err_t dotdot_err = bfs_dir_parent_insert(&fs->dir_tree, dir_ino,
-                                                         parent_ino);
-            if (rollback_err == BFS_OK) rollback_err = dotdot_err;
-        }
-        bfs_err_t comment_err = fs_restore_comment(fs, dir_ino, &comment);
-        if (rollback_err == BFS_OK) rollback_err = comment_err;
+        bfs_err_t restore_err = fs_restore_dir_links(fs, dir_ino, parent_ino,
+                                                     removed_dotdot, &comment);
+        if (rollback_err == BFS_OK) rollback_err = restore_err;
         return fs_cleanup_result(fs, err, rollback_err);
     }
     return BFS_OK;
@@ -979,9 +1020,11 @@ bfs_err_t bfs_fs_mkdir(bfs_fs_t *fs, uint32_t parent_ino, const char *name, uint
 }
 
 #ifdef BFS_PERF_PROBE
-static bfs_err_t fs_delete_file_work(bfs_fs_t *fs, uint32_t parent_ino, const char *name, uint8_t name_len)
+static bfs_err_t fs_delete_file_work(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
+                                     uint8_t name_len, uint32_t protection_deny)
 #else
-bfs_err_t bfs_fs_delete_file(bfs_fs_t *fs, uint32_t parent_ino, const char *name, uint8_t name_len)
+bfs_err_t bfs_fs_delete_file_checked(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
+                                     uint8_t name_len, uint32_t protection_deny)
 #endif
 {
     if (!fs_handle_valid(fs)) return BFS_ERR_INVAL;
@@ -991,24 +1034,32 @@ bfs_err_t bfs_fs_delete_file(bfs_fs_t *fs, uint32_t parent_ino, const char *name
     bfs_lock_write(&fs->lock);
     bfs_err_t err = bfs_fs_ensure_free_headroom(fs, BFS_FS_OP_FREE_RESERVE);
     if (err == BFS_OK)
-        err = fs_delete_file_unlocked(fs, parent_ino, name, name_len, false, NULL);
+        err = fs_delete_file_unlocked(fs, parent_ino, name, name_len, false,
+                                      protection_deny, NULL);
     err = fs_namespace_result(fs, err);
     bfs_lock_unlock(&fs->lock);
     return err;
 }
 
 #ifdef BFS_PERF_PROBE
-bfs_err_t bfs_fs_delete_file(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
-                             uint8_t name_len)
+bfs_err_t bfs_fs_delete_file_checked(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
+                                     uint8_t name_len, uint32_t protection_deny)
 {
     struct EClockVal started = {0};
     bfs_perf_probe_begin(&started);
-    bfs_err_t result = fs_delete_file_work(fs, parent_ino, name, name_len);
+    bfs_err_t result = fs_delete_file_work(fs, parent_ino, name, name_len,
+                                           protection_deny);
     bfs_perf_probe_cpu_scope_record(BFS_PERF_CPU_SCOPE_CORE_DELETE,
                                     bfs_perf_probe_elapsed(&started));
     return result;
 }
 #endif
+
+bfs_err_t bfs_fs_delete_file(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
+                             uint8_t name_len)
+{
+    return bfs_fs_delete_file_checked(fs, parent_ino, name, name_len, 0);
+}
 
 bfs_err_t bfs_fs_unlink_open_file(bfs_fs_t *fs, uint32_t parent_ino,
                                   const char *name, uint8_t name_len,
@@ -1022,7 +1073,7 @@ bfs_err_t bfs_fs_unlink_open_file(bfs_fs_t *fs, uint32_t parent_ino,
     uint32_t orphan = 0;
     bfs_err_t err = bfs_fs_ensure_free_headroom(fs, BFS_FS_OP_FREE_RESERVE);
     if (err == BFS_OK)
-        err = fs_delete_file_unlocked(fs, parent_ino, name, name_len, true, &orphan);
+        err = fs_delete_file_unlocked(fs, parent_ino, name, name_len, true, 0, &orphan);
     err = fs_namespace_result(fs, err);
     bfs_lock_unlock(&fs->lock);
     if (err == BFS_OK && orphan_ino_out) *orphan_ino_out = orphan;
@@ -1041,7 +1092,8 @@ bfs_err_t bfs_fs_reap_unlinked_file(bfs_fs_t *fs, uint32_t ino)
     return err;
 }
 
-bfs_err_t bfs_fs_rmdir(bfs_fs_t *fs, uint32_t parent_ino, const char *name, uint8_t name_len)
+bfs_err_t bfs_fs_rmdir_checked(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
+                               uint8_t name_len, uint32_t protection_deny)
 {
     if (!fs_handle_valid(fs)) return BFS_ERR_INVAL;
     if (fs->read_only) return BFS_ERR_UNSUPPORTED;
@@ -1050,10 +1102,15 @@ bfs_err_t bfs_fs_rmdir(bfs_fs_t *fs, uint32_t parent_ino, const char *name, uint
     bfs_lock_write(&fs->lock);
     bfs_err_t err = bfs_fs_ensure_free_headroom(fs, BFS_FS_OP_FREE_RESERVE);
     if (err == BFS_OK)
-        err = fs_rmdir_unlocked(fs, parent_ino, name, name_len);
+        err = fs_rmdir_unlocked(fs, parent_ino, name, name_len, protection_deny);
     err = fs_namespace_result(fs, err);
     bfs_lock_unlock(&fs->lock);
     return err;
+}
+
+bfs_err_t bfs_fs_rmdir(bfs_fs_t *fs, uint32_t parent_ino, const char *name, uint8_t name_len)
+{
+    return bfs_fs_rmdir_checked(fs, parent_ino, name, name_len, 0);
 }
 
 bfs_err_t bfs_fs_rename(bfs_fs_t *fs, uint32_t old_parent, const char *old_name, uint8_t old_len, uint32_t new_parent, const char *new_name, uint8_t new_len)

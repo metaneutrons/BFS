@@ -305,6 +305,63 @@ static void test_scan_while_deleting(void)
     teardown(fs);
 }
 
+/* ── Test: checked delete and rmdir ───────────────────────── */
+
+#define TEST_DENY 0x1u
+
+static void set_protection(bfs_fs_t *fs, uint32_t ino, uint32_t protection)
+{
+    bfs_inode_t inode;
+    TEST_ASSERT_EQ(bfs_inode_read(&fs->inode_tree, ino, &inode), BFS_OK);
+    inode.protection = bfs_be32(protection);
+    TEST_ASSERT_EQ(bfs_inode_write(&fs->inode_tree, ino, &inode), BFS_OK);
+}
+
+static void test_checked_delete_refuses_protected_file(void)
+{
+    bfs_fs_t *fs = setup();
+    uint32_t ino, found, type;
+    TEST_ASSERT_EQ(bfs_fs_create_file(fs, BFS_ROOT_INO, "keep", 4, &ino), BFS_OK);
+    set_protection(fs, ino, TEST_DENY);
+    TEST_ASSERT_EQ(bfs_fs_delete_file_checked(fs, BFS_ROOT_INO, "keep", 4, TEST_DENY),
+                   BFS_ERR_PROTECTED);
+    TEST_ASSERT_EQ(bfs_dir_lookup(&fs->dir_tree, BFS_ROOT_INO, "keep", 4, &found, &type),
+                   BFS_OK);
+    TEST_ASSERT_EQ(found, ino);
+    bfs_inode_t inode;
+    TEST_ASSERT_EQ(bfs_inode_read(&fs->inode_tree, ino, &inode), BFS_OK);
+    /* Other bits do not refuse, and a zero mask checks nothing. */
+    TEST_ASSERT_EQ(bfs_fs_delete_file_checked(fs, BFS_ROOT_INO, "keep", 4, 0x2u), BFS_OK);
+    TEST_ASSERT_EQ(bfs_dir_lookup(&fs->dir_tree, BFS_ROOT_INO, "keep", 4, &found, &type),
+                   BFS_ERR_NOTFOUND);
+    TEST_ASSERT_EQ(bfs_fs_create_file(fs, BFS_ROOT_INO, "gone", 4, &ino), BFS_OK);
+    set_protection(fs, ino, TEST_DENY);
+    TEST_ASSERT_EQ(bfs_fs_delete_file(fs, BFS_ROOT_INO, "gone", 4), BFS_OK);
+    teardown(fs);
+}
+
+static void test_checked_rmdir_checks_protection_before_emptiness(void)
+{
+    bfs_fs_t *fs = setup();
+    uint32_t dir, child, found, type;
+    TEST_ASSERT_EQ(bfs_fs_mkdir(fs, BFS_ROOT_INO, "d", 1, &dir), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_create_file(fs, dir, "c", 1, &child), BFS_OK);
+    set_protection(fs, dir, TEST_DENY);
+    TEST_ASSERT_EQ(bfs_fs_rmdir_checked(fs, BFS_ROOT_INO, "d", 1, TEST_DENY),
+                   BFS_ERR_PROTECTED);
+    TEST_ASSERT_EQ(bfs_fs_rmdir_checked(fs, BFS_ROOT_INO, "d", 1, 0), BFS_ERR_NOTEMPTY);
+    TEST_ASSERT_EQ(bfs_fs_delete_file(fs, dir, "c", 1), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_rmdir_checked(fs, BFS_ROOT_INO, "d", 1, TEST_DENY),
+                   BFS_ERR_PROTECTED);
+    TEST_ASSERT_EQ(bfs_dir_lookup(&fs->dir_tree, BFS_ROOT_INO, "d", 1, &found, &type),
+                   BFS_OK);
+    set_protection(fs, dir, 0);
+    TEST_ASSERT_EQ(bfs_fs_rmdir_checked(fs, BFS_ROOT_INO, "d", 1, TEST_DENY), BFS_OK);
+    TEST_ASSERT_EQ(bfs_dir_lookup(&fs->dir_tree, BFS_ROOT_INO, "d", 1, &found, &type),
+                   BFS_ERR_NOTFOUND);
+    teardown(fs);
+}
+
 TEST_SUITE_BEGIN("Directory Operations")
     TEST_RUN(test_create_file);
     TEST_RUN(test_mkdir);
@@ -315,4 +372,6 @@ TEST_SUITE_BEGIN("Directory Operations")
     TEST_RUN(test_rename_replaces_file_and_preserves_open_target);
     TEST_RUN(test_rename_replaces_empty_directory_and_rekeys_case);
     TEST_RUN(test_scan_while_deleting);
+    TEST_RUN(test_checked_delete_refuses_protected_file);
+    TEST_RUN(test_checked_rmdir_checks_protection_before_emptiness);
 TEST_SUITE_END()
