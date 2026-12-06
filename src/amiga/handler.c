@@ -3057,14 +3057,14 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
         if (InodeIsInUse(h, ino)) { res2 = ERROR_OBJECT_IN_USE; break; }
 
-        res2 = CheckProtection(h, ino, FIBF_DELETE);
-        if (res2) break;
-
+        /* The core checks FIBF_DELETE on the inode it reads anyway. */
         if (type == BFS_INODE_DIR)
-            err = bfs_fs_rmdir(&h->fs, parent_ino, namebuf, len);
+            err = bfs_fs_rmdir_checked(&h->fs, parent_ino, namebuf, len, FIBF_DELETE);
         else
-            err = bfs_fs_delete_file(&h->fs, parent_ino, namebuf, len);
+            err = bfs_fs_delete_file_checked(&h->fs, parent_ino, namebuf, len,
+                                             FIBF_DELETE);
 
+        if (err == BFS_ERR_PROTECTED) { res2 = ERROR_DELETE_PROTECTED; break; }
         if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
         res1 = DOSTRUE;
         res2 = 0;
