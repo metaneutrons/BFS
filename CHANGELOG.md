@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.1](https://github.com/metaneutrons/BFS/compare/v0.3.0...v0.3.1) (2026-12-06)
+
+
+### Features
+
+* **amiga:** event trace, host classifier and CI scenarios for the ExAll hit-rate measurement ([#117](https://github.com/metaneutrons/BFS/issues/117)) ([aabb221](https://github.com/metaneutrons/BFS/commit/aabb221271fb09aba85ad8acc94f7227c9dbb6d0))
+
+
+### Bug Fixes
+
+* **amiga:** cast the timer device name so the perf-probe handlers build ([#121](https://github.com/metaneutrons/BFS/issues/121)) ([98b6b46](https://github.com/metaneutrons/BFS/commit/98b6b466b98c02d75317a00ebde62aec37e52469))
+
+
+### Performance Improvements
+
+* **alloc:** take data runs for block-by-block appends ([#123](https://github.com/metaneutrons/BFS/issues/123)) ([cd0d214](https://github.com/metaneutrons/BFS/commit/cd0d21427c289c06ae3707ef342c11b489b248ff))
+* **core:** keep the inode view in the file handle ([#120](https://github.com/metaneutrons/BFS/issues/120)) ([2a1fa44](https://github.com/metaneutrons/BFS/commit/2a1fa44036b657f5d6923364b116813ca34833f5))
+* **file:** hold partial blocks of new data in the cache ([#125](https://github.com/metaneutrons/BFS/issues/125)) ([85eeb60](https://github.com/metaneutrons/BFS/commit/85eeb6043fa022e4b1b26ed7ff0b3ecdd3328b65))
+* **file:** write full blocks straight from the caller's buffer ([#122](https://github.com/metaneutrons/BFS/issues/122)) ([99193c2](https://github.com/metaneutrons/BFS/commit/99193c2cc3e6df0519f49d6a061f479414e80c16))
+* **inode:** start created inodes in the pending table ([#124](https://github.com/metaneutrons/BFS/issues/124)) ([9deac5b](https://github.com/metaneutrons/BFS/commit/9deac5b365a327737d208da4612c735ba75a82eb))
+
 ## [0.3.0](https://github.com/metaneutrons/BFS/compare/v0.2.1...v0.3.0) (2026-10-12)
 
 
