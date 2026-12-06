@@ -40,7 +40,7 @@ void DeleteIORequest(struct IORequest *request)
     (void)request;
 }
 
-LONG OpenDevice(const char *name, ULONG unit, struct IORequest *request,
+LONG OpenDevice(CONST_STRPTR name, ULONG unit, struct IORequest *request,
                 ULONG flags)
 {
     if (!name || unit != UNIT_ECLOCK || !request || flags != 0) return -1;
