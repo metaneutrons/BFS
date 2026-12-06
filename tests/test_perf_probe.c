@@ -40,7 +40,7 @@ void DeleteIORequest(struct IORequest *request)
     (void)request;
 }
 
-LONG OpenDevice(const char *name, ULONG unit, struct IORequest *request,
+LONG OpenDevice(CONST_STRPTR name, ULONG unit, struct IORequest *request,
                 ULONG flags)
 {
     if (!name || unit != UNIT_ECLOCK || !request || flags != 0) return -1;
@@ -455,8 +455,10 @@ static void test_write_sidecar_real_growth_counts_and_data(void)
         TEST_ASSERT_EQ(bfs_file_write(&file, data, sizeof(data)), (int32_t)sizeof(data));
     /* The host calls the shared core directly: no Amiga protection packet.
      * The inode was created in this transaction, so it is pending from the
-     * start and no write reaches the tree; the commit writes the copy. */
-    TEST_ASSERT_EQ(bfs_write_probe_counters.inode_read_calls, 256u);
+     * start and no write reaches the tree; the commit writes the copy. The
+     * first write uses the view the open stored; each later one follows an
+     * update of the pending copy and reads the inode again. */
+    TEST_ASSERT_EQ(bfs_write_probe_counters.inode_read_calls, 255u);
     TEST_ASSERT_EQ(bfs_write_probe_counters.inode_write_calls, 0u);
     TEST_ASSERT_EQ(bfs_write_probe_counters.extent_map_calls, 256u);
     TEST_ASSERT_EQ(bfs_write_probe_counters.freespace_goal_calls, 256u);

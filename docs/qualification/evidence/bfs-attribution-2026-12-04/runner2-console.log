@@ -1,0 +1,21 @@
+START 1.1 attr2-split-1-bfs-first 2026-12-04T22:01:59Z
+PASS 1.1 attr2-split-1-bfs-first 2026-12-04T22:02:43Z
+START 2.1 attr2-split-2-pfs3-first 2026-12-04T22:02:59Z
+REJECTED 2.1 attr2-split-2-pfs3-first ERROR: bfs.SEQ_READ_8M: read-only phase has nonzero NODE_CRC_WRITE_SAMPLE_TICKS
+START 2.2 attr2-split-2-pfs3-first-a2 2026-12-04T22:03:37Z
+REJECTED 2.2 attr2-split-2-pfs3-first-a2 ERROR: bfs.SEQ_READ_8M: read-only phase has nonzero NODE_CRC_WRITE_SAMPLE_TICKS
+START 2.3 attr2-split-2-pfs3-first-a3 2026-12-04T22:04:15Z
+PASS 2.3 attr2-split-2-pfs3-first-a3 2026-12-04T22:04:49Z
+START 3.1 attr2-split-3-bfs-first 2026-12-04T22:04:50Z
+PASS 3.1 attr2-split-3-bfs-first 2026-12-04T22:05:23Z
+START 4.1 attr2-split-4-pfs3-first 2026-12-04T22:05:24Z
+PASS 4.1 attr2-split-4-pfs3-first 2026-12-04T22:05:58Z
+START 5.1 attr2-splitd-1-bfs-first 2026-12-04T22:05:58Z
+PASS 5.1 attr2-splitd-1-bfs-first 2026-12-04T22:06:33Z
+START 6.1 attr2-splitd-2-pfs3-first 2026-12-04T22:06:33Z
+PASS 6.1 attr2-splitd-2-pfs3-first 2026-12-04T22:07:07Z
+START 7.1 attr2-splitd-3-bfs-first 2026-12-04T22:07:07Z
+PASS 7.1 attr2-splitd-3-bfs-first 2026-12-04T22:07:38Z
+START 8.1 attr2-splitd-4-pfs3-first 2026-12-04T22:07:38Z
+PASS 8.1 attr2-splitd-4-pfs3-first 2026-12-04T22:08:25Z
+ATTRIBUTION_RUN2_COMPLETE 8 2026-12-04T22:08:25Z

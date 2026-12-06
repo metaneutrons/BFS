@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-/* Regression coverage for inode reuse within one file-write operation. */
+/* Regression coverage for inode reuse within one file-write operation and
+ * across operations through the handle's inode view. */
 
 #include "test_harness.h"
 #include "bfs_file.h"
@@ -230,23 +231,38 @@ static void test_stamped_write_to_open_unlinked_inode(void)
     fixture_close(&fixture);
 }
 
-static void test_write_reuses_the_refresh_inode_lookup(void)
+typedef struct {
+    bfs_err_t lookup_err;
+    bfs_err_t update_err;
+    bfs_err_t sync_err;
+    int32_t write_result;
+    uint32_t stamp_calls;
+    uint32_t lookup;
+    uint32_t update;
+    uint32_t operation;
+} write_lookup_count_t;
+
+/* Count B+tree key comparisons through a test-local comparator wrapper for a
+ * one-byte stamped write on a handle opened before a commit. The calibration
+ * update writes back the inode it read, changed only if change_behind_handle.
+ * An identical write is no tree mutation, so the handle's view stays current.
+ * BIO read counts are intentionally not used as the oracle. */
+static void count_write_lookups(bool change_behind_handle,
+                                write_lookup_count_t *count)
 {
+    memset(count, 0, sizeof(*count));
     inode_reuse_fixture_t fixture;
     TEST_ASSERT(fixture_open(&fixture));
     uint32_t ino = 0;
     TEST_ASSERT_EQ(bfs_fs_create_file(&fixture.fs, BFS_ROOT_INO,
                                       "probe", 5, &ino), BFS_OK);
+    /* The commit publishes the pending inode, so the handle opens after it. */
+    TEST_ASSERT_EQ(bfs_fs_sync(&fixture.fs), BFS_OK);
     bfs_file_t file;
     TEST_ASSERT_EQ(bfs_file_open(&file, &fixture.fs, ino), BFS_OK);
     bfs_inode_t inode;
     TEST_ASSERT_EQ(bfs_inode_read(&fixture.fs.inode_tree, ino, &inode), BFS_OK);
-    TEST_ASSERT_EQ(bfs_fs_sync(&fixture.fs), BFS_OK);
 
-    /* Count B+tree key comparisons through a test-local comparator wrapper.
-     * A one-byte write has one refresh lookup and one inode update. Reuse of
-     * the refreshed value removes only the second lookup; BIO read counts are
-     * intentionally not used as the oracle. */
     bfs_btree_t *tree = &fixture.fs.inode_tree;
     const bfs_btree_ops_t *saved_ops = tree->ops;
     bfs_btree_ops_t counting_ops = *saved_ops;
@@ -254,33 +270,58 @@ static void test_write_reuses_the_refresh_inode_lookup(void)
     tree->ops = &counting_ops;
 
     reset_inode_compare_probe(tree);
-    bfs_err_t lookup_err = bfs_inode_read(tree, ino, &inode);
-    uint32_t lookup_comparisons = inode_compare_calls;
+    count->lookup_err = bfs_inode_read(tree, ino, &inode);
+    count->lookup = inode_compare_calls;
 
+    if (change_behind_handle)
+        inode.protection = bfs_be32(bfs_be32(inode.protection) ^ 0x10u);
     reset_inode_compare_probe(tree);
-    bfs_err_t update_err = bfs_inode_write(tree, ino, &inode);
-    uint32_t update_comparisons = inode_compare_calls;
-    bfs_err_t sync_err = bfs_fs_sync(&fixture.fs);
+    count->update_err = bfs_inode_write(tree, ino, &inode);
+    count->update = inode_compare_calls;
+    count->sync_err = bfs_fs_sync(&fixture.fs);
 
     reuse_stamp_source_t source = {
         .value = {.days = 7, .mins = 8, .ticks = 9},
         .calls = 0,
     };
     reset_inode_compare_probe(tree);
-    int32_t write_result = bfs_file_write_with_stamp(&file, "x", 1,
-                                                     sample_reuse_stamp, &source, 0);
-    uint32_t operation_comparisons = inode_compare_calls;
+    count->write_result = bfs_file_write_with_stamp(&file, "x", 1,
+                                                    sample_reuse_stamp, &source, 0);
+    count->operation = inode_compare_calls;
+    count->stamp_calls = source.calls;
     tree->ops = saved_ops;
-
     fixture_close(&fixture);
-    TEST_ASSERT_EQ(lookup_err, BFS_OK);
-    TEST_ASSERT_EQ(update_err, BFS_OK);
-    TEST_ASSERT_EQ(sync_err, BFS_OK);
-    TEST_ASSERT_EQ(write_result, 1);
-    TEST_ASSERT_EQ(source.calls, 1);
-    TEST_ASSERT(lookup_comparisons > 0);
-    TEST_ASSERT(update_comparisons > 0);
-    TEST_ASSERT_EQ(operation_comparisons, lookup_comparisons + update_comparisons);
+}
+
+static void assert_write_lookup_count(const write_lookup_count_t *count)
+{
+    TEST_ASSERT_EQ(count->lookup_err, BFS_OK);
+    TEST_ASSERT_EQ(count->update_err, BFS_OK);
+    TEST_ASSERT_EQ(count->sync_err, BFS_OK);
+    TEST_ASSERT_EQ(count->write_result, 1);
+    TEST_ASSERT_EQ(count->stamp_calls, 1);
+    TEST_ASSERT(count->lookup > 0);
+    TEST_ASSERT(count->update > 0);
+}
+
+static void test_write_reuses_the_refresh_inode_lookup(void)
+{
+    /* The inode changed behind the handle: one refresh lookup, then the
+     * update reuses the refreshed value instead of a second lookup. */
+    write_lookup_count_t count;
+    count_write_lookups(true, &count);
+    assert_write_lookup_count(&count);
+    TEST_ASSERT_EQ(count.operation, count.lookup + count.update);
+}
+
+static void test_write_with_current_view_skips_the_lookup(void)
+{
+    /* Nothing changed the inode since the open: the refresh uses the handle's
+     * view and the write costs only the update. */
+    write_lookup_count_t count;
+    count_write_lookups(false, &count);
+    assert_write_lookup_count(&count);
+    TEST_ASSERT_EQ(count.operation, count.update);
 }
 
 TEST_SUITE_BEGIN("File Inode Reuse")
@@ -288,4 +329,5 @@ TEST_SUITE_BEGIN("File Inode Reuse")
     TEST_RUN(test_stamped_write_preserves_current_metadata_and_comment);
     TEST_RUN(test_stamped_write_to_open_unlinked_inode);
     TEST_RUN(test_write_reuses_the_refresh_inode_lookup);
+    TEST_RUN(test_write_with_current_view_skips_the_lookup);
 TEST_SUITE_END()

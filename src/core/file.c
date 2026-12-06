@@ -112,6 +112,43 @@ static bfs_err_t file_block_for_offset(bfs_fs_t *fs, uint64_t offset, uint32_t *
     return BFS_OK;
 }
 
+/* The handle's inode view. A read of the inode tree returns the pending copy
+ * if one exists, else the tree's leaf. Every change to either moves the tree's
+ * root or generation (B+tree mutation) or the pending version (slot taken,
+ * updated, dropped, flushed or discarded), so a view taken from a read stays
+ * equal to a fresh read while all three are unchanged. Only reads store it. */
+static void file_view_store(bfs_file_t *f, const bfs_inode_t *inode)
+{
+    if (inode != &f->view) f->view = *inode;
+    f->view_root = f->inode_tree->root;
+    f->view_generation = f->inode_tree->generation;
+    f->view_pending_version = bfs_inode_pending_version(f->inode_tree);
+    f->view_valid = true;
+}
+
+static bool file_view_current(const bfs_file_t *f)
+{
+    return f->view_valid && f->view_root == f->inode_tree->root &&
+           f->view_generation == f->inode_tree->generation &&
+           f->view_pending_version == bfs_inode_pending_version(f->inode_tree);
+}
+
+/* The current inode of the handle: the view while it is current, else a read
+ * that renews the view. A failed read leaves no view. */
+static bfs_err_t file_read_inode(bfs_file_t *f, bfs_inode_t *inode)
+{
+    if (file_view_current(f)) {
+        *inode = f->view;
+        return BFS_OK;
+    }
+    f->view_valid = false;
+    bfs_err_t err = f->unlinked
+                        ? bfs_inode_read_unlinked(f->inode_tree, f->inode_nr, inode)
+                        : bfs_inode_read(f->inode_tree, f->inode_nr, inode);
+    if (err == BFS_OK) file_view_store(f, inode);
+    return err;
+}
+
 static bfs_err_t file_open_from_inode_unlocked(bfs_file_t *f, bfs_fs_t *fs,
                                                bfs_btree_t *inode_tree,
                                                uint32_t inode_nr, bool unlinked,
@@ -162,8 +199,10 @@ static bfs_err_t file_open_from_tree_unlocked(bfs_file_t *f, bfs_fs_t *fs,
     bfs_err_t err = unlinked ? bfs_inode_read_unlinked(inode_tree, inode_nr, &inode)
                              : bfs_inode_read(inode_tree, inode_nr, &inode);
     if (err != BFS_OK) return err;
-    return file_open_from_inode_unlocked(f, fs, inode_tree, inode_nr, unlinked,
-                                         &inode);
+    err = file_open_from_inode_unlocked(f, fs, inode_tree, inode_nr, unlinked,
+                                        &inode);
+    if (err == BFS_OK) file_view_store(f, &inode);
+    return err;
 }
 
 bfs_err_t bfs_file_open_unlocked(bfs_file_t *f, bfs_fs_t *fs, uint32_t inode_nr)
@@ -815,8 +854,7 @@ static bfs_err_t file_refresh_unlocked(bfs_file_t *f,
     bfs_inode_t fallback;
     bfs_inode_t *inode = seed ? &seed->inode : &fallback;
     if (seed) seed->valid = false;
-    err = f->unlinked ? bfs_inode_read_unlinked(f->inode_tree, f->inode_nr, inode)
-                      : bfs_inode_read(f->inode_tree, f->inode_nr, inode);
+    err = file_read_inode(f, inode);
     if (err != BFS_OK) return err;
     uint64_t size = ((uint64_t)bfs_be32(inode->size_hi) << 32) | bfs_be32(inode->size_lo);
     /* An inline extent can grow while root and size stay the same. */
@@ -832,6 +870,7 @@ static bfs_err_t file_refresh_unlocked(bfs_file_t *f,
     if (err != BFS_OK) return err;
     current.offset = offset;
     *f = current;
+    file_view_store(f, inode);
     file_inode_seed_store(seed, f, inode);
     return BFS_OK;
 }
@@ -885,6 +924,30 @@ int32_t bfs_file_read(bfs_file_t *f, void *buf, uint32_t len)
     if (err == BFS_OK) err = bfs_file_read_unlocked(f, buf, len);
     bfs_lock_unlock(&f->fs->lock);
     return err;
+}
+
+int32_t bfs_file_read_checked(bfs_file_t *f, void *buf, uint32_t len,
+                              uint32_t protection_deny)
+{
+    if (!f || !f->fs || !f->fs->mounted || (len != 0 && !buf))
+        return BFS_ERR_INVAL;
+    /* Exclusive for the shared scratch buffer, as bfs_file_read. */
+    bfs_lock_write(&f->fs->lock);
+    int32_t err = file_refresh_unlocked(f, NULL);
+    /* A successful refresh leaves the view current: it is the inode the read
+     * uses. Without it, deny. */
+    if (err == BFS_OK && protection_deny != 0 &&
+        (!f->view_valid ||
+         (bfs_be32(f->view.protection) & protection_deny) != 0))
+        err = BFS_ERR_PROTECTED;
+    if (err == BFS_OK) err = bfs_file_read_unlocked(f, buf, len);
+    bfs_lock_unlock(&f->fs->lock);
+    return err;
+}
+
+uint32_t bfs_file_protection(const bfs_file_t *f)
+{
+    return f && f->view_valid ? bfs_be32(f->view.protection) : 0;
 }
 
 #ifdef BFS_PERF_PROBE
@@ -989,7 +1052,10 @@ bfs_err_t bfs_file_mark_unlinked(bfs_file_t *f)
     bfs_lock_write(&f->fs->lock);
     bfs_inode_t inode;
     bfs_err_t err = bfs_inode_read_unlinked(f->inode_tree, f->inode_nr, &inode);
-    if (err == BFS_OK) f->unlinked = true;
+    if (err == BFS_OK) {
+        f->unlinked = true;
+        file_view_store(f, &inode);
+    }
     bfs_lock_unlock(&f->fs->lock);
     return err;
 }
