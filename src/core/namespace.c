@@ -373,20 +373,39 @@ delete_out:
     return err;
 }
 
-static bfs_err_t fs_delete_file_unlocked(bfs_fs_t *fs, uint32_t parent_ino,
-                                         const char *name, uint8_t name_len,
-                                         bool preserve_final_link,
-                                         uint32_t protection_deny,
-                                         uint32_t *orphan_ino_out)
-{
-    uint32_t ino, type;
+/* The entry the caller looked up, at pos. */
+typedef struct {
+    uint32_t parent_ino;
+    const char *name;
+    uint8_t name_len;
+    uint32_t ino;
+    uint32_t type;
     bfs_dir_pos_t pos;
-    bfs_err_t err = bfs_dir_lookup_pos(&fs->dir_tree, parent_ino, name, name_len,
-                                       &ino, &type, &pos);
-    if (err != BFS_OK) return err;
+} fs_found_entry_t;
+
+static bfs_err_t fs_lookup_entry(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
+                                 uint8_t name_len, fs_found_entry_t *entry)
+{
+    entry->parent_ino = parent_ino;
+    entry->name = name;
+    entry->name_len = name_len;
+    return bfs_dir_lookup_pos(&fs->dir_tree, parent_ino, name, name_len,
+                              &entry->ino, &entry->type, &entry->pos);
+}
+
+static bfs_err_t fs_delete_found_file(bfs_fs_t *fs, const fs_found_entry_t *entry,
+                                      bool preserve_final_link,
+                                      uint32_t protection_deny,
+                                      uint32_t *orphan_ino_out)
+{
+    uint32_t parent_ino = entry->parent_ino;
+    const char *name = entry->name;
+    uint8_t name_len = entry->name_len;
+    uint32_t ino = entry->ino, type = entry->type;
+    bfs_dir_pos_t pos = entry->pos;
     if (type == BFS_INODE_DIR) return BFS_ERR_INVAL;
     bfs_inode_t inode;
-    err = fs_read_for_removal(fs, ino, protection_deny, &inode);
+    bfs_err_t err = fs_read_for_removal(fs, ino, protection_deny, &inode);
     if (err != BFS_OK) return err;
 
     uint32_t lc = bfs_be32(inode.link_count);
@@ -400,6 +419,19 @@ static bfs_err_t fs_delete_file_unlocked(bfs_fs_t *fs, uint32_t parent_ino,
     }
 
     return fs_delete_final_link(fs, parent_ino, name, name_len, ino, type, &pos, &inode);
+}
+
+static bfs_err_t fs_delete_file_unlocked(bfs_fs_t *fs, uint32_t parent_ino,
+                                         const char *name, uint8_t name_len,
+                                         bool preserve_final_link,
+                                         uint32_t protection_deny,
+                                         uint32_t *orphan_ino_out)
+{
+    fs_found_entry_t entry;
+    bfs_err_t err = fs_lookup_entry(fs, parent_ino, name, name_len, &entry);
+    if (err != BFS_OK) return err;
+    return fs_delete_found_file(fs, &entry, preserve_final_link, protection_deny,
+                                orphan_ino_out);
 }
 
 static bfs_err_t fs_reap_unlinked_file_unlocked(bfs_fs_t *fs, uint32_t ino)
@@ -519,21 +551,18 @@ static bfs_err_t fs_restore_dir_links(bfs_fs_t *fs, uint32_t dir_ino, uint32_t p
     return err != BFS_OK ? err : comment_err;
 }
 
-static bfs_err_t fs_rmdir_unlocked(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
-                                   uint8_t name_len, uint32_t protection_deny)
+static bfs_err_t fs_rmdir_found(bfs_fs_t *fs, const fs_found_entry_t *entry,
+                                uint32_t protection_deny)
 {
-    bfs_err_t err = fs_require_dir(fs, parent_ino);
-    if (err != BFS_OK) return err;
-
-    uint32_t dir_ino, type;
-    bfs_dir_pos_t pos;
-    err = bfs_dir_lookup_pos(&fs->dir_tree, parent_ino, name, name_len, &dir_ino,
-                             &type, &pos);
-    if (err != BFS_OK) return err;
-    if (type != BFS_INODE_DIR) return BFS_ERR_INVAL;
+    uint32_t parent_ino = entry->parent_ino;
+    const char *name = entry->name;
+    uint8_t name_len = entry->name_len;
+    uint32_t dir_ino = entry->ino;
+    bfs_dir_pos_t pos = entry->pos;
+    if (entry->type != BFS_INODE_DIR) return BFS_ERR_INVAL;
     /* Protection is checked before emptiness, as the handler did. */
     bfs_inode_t dir_inode;
-    err = fs_read_for_removal(fs, dir_ino, protection_deny, &dir_inode);
+    bfs_err_t err = fs_read_for_removal(fs, dir_ino, protection_deny, &dir_inode);
     if (err != BFS_OK) return err;
     err = fs_require_empty_dir(fs, dir_ino);
     if (err != BFS_OK) return err;
@@ -570,6 +599,38 @@ static bfs_err_t fs_rmdir_unlocked(bfs_fs_t *fs, uint32_t parent_ino, const char
         return fs_cleanup_result(fs, err, rollback_err);
     }
     return BFS_OK;
+}
+
+static bfs_err_t fs_rmdir_unlocked(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
+                                   uint8_t name_len, uint32_t protection_deny)
+{
+    bfs_err_t err = fs_require_dir(fs, parent_ino);
+    if (err != BFS_OK) return err;
+    fs_found_entry_t entry;
+    err = fs_lookup_entry(fs, parent_ino, name, name_len, &entry);
+    if (err != BFS_OK) return err;
+    return fs_rmdir_found(fs, &entry, protection_deny);
+}
+
+/* One lookup for the guard and the removal: a directory goes the rmdir way,
+ * anything else the file way, both at the position found. */
+static bfs_err_t fs_delete_object_unlocked(bfs_fs_t *fs, uint32_t parent_ino,
+                                           const char *name, uint8_t name_len,
+                                           uint32_t protection_deny,
+                                           bfs_fs_delete_guard_fn guard, void *ctx)
+{
+    fs_found_entry_t entry;
+    bfs_err_t err = fs_lookup_entry(fs, parent_ino, name, name_len, &entry);
+    if (err != BFS_OK) return err;
+    if (guard) {
+        err = guard(ctx, entry.ino, entry.type);
+        if (err != BFS_OK) return err;
+    }
+    if (entry.type != BFS_INODE_DIR)
+        return fs_delete_found_file(fs, &entry, false, protection_deny, NULL);
+    err = fs_require_dir(fs, parent_ino);
+    if (err != BFS_OK) return err;
+    return fs_rmdir_found(fs, &entry, protection_deny);
 }
 
 static bfs_err_t fs_dir_is_descendant(bfs_fs_t *fs, uint32_t dir_ino, uint32_t ancestor_ino,
@@ -1114,6 +1175,45 @@ bfs_err_t bfs_fs_rmdir(bfs_fs_t *fs, uint32_t parent_ino, const char *name, uint
 {
     return bfs_fs_rmdir_checked(fs, parent_ino, name, name_len, 0);
 }
+
+#ifdef BFS_PERF_PROBE
+static bfs_err_t fs_delete_object_work(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
+                                       uint8_t name_len, uint32_t protection_deny,
+                                       bfs_fs_delete_guard_fn guard, void *ctx)
+#else
+bfs_err_t bfs_fs_delete_object_checked(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
+                                       uint8_t name_len, uint32_t protection_deny,
+                                       bfs_fs_delete_guard_fn guard, void *ctx)
+#endif
+{
+    if (!fs_handle_valid(fs)) return BFS_ERR_INVAL;
+    if (fs->read_only) return BFS_ERR_UNSUPPORTED;
+    if (parent_ino == 0 || !fs_name_valid(name, name_len))
+        return BFS_ERR_INVAL;
+    bfs_lock_write(&fs->lock);
+    bfs_err_t err = bfs_fs_ensure_free_headroom(fs, BFS_FS_OP_FREE_RESERVE);
+    if (err == BFS_OK)
+        err = fs_delete_object_unlocked(fs, parent_ino, name, name_len, protection_deny,
+                                        guard, ctx);
+    err = fs_namespace_result(fs, err);
+    bfs_lock_unlock(&fs->lock);
+    return err;
+}
+
+#ifdef BFS_PERF_PROBE
+bfs_err_t bfs_fs_delete_object_checked(bfs_fs_t *fs, uint32_t parent_ino, const char *name,
+                                       uint8_t name_len, uint32_t protection_deny,
+                                       bfs_fs_delete_guard_fn guard, void *ctx)
+{
+    struct EClockVal started = {0};
+    bfs_perf_probe_begin(&started);
+    bfs_err_t result = fs_delete_object_work(fs, parent_ino, name, name_len,
+                                             protection_deny, guard, ctx);
+    bfs_perf_probe_cpu_scope_record(BFS_PERF_CPU_SCOPE_CORE_DELETE,
+                                    bfs_perf_probe_elapsed(&started));
+    return result;
+}
+#endif
 
 bfs_err_t bfs_fs_rename(bfs_fs_t *fs, uint32_t old_parent, const char *old_name, uint8_t old_len, uint32_t new_parent, const char *new_name, uint8_t new_len)
 {

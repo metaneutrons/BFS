@@ -1188,6 +1188,20 @@ static bool InodeIsInUse(const struct bfs_handler *h, uint32_t ino)
     return InodeAccessConflicts(h, ino, EXCLUSIVE_LOCK);
 }
 
+typedef struct {
+    const struct bfs_handler *h;
+    bool in_use;
+} delete_guard_t;
+
+/* A delete must not remove an object that a lock or an open file holds. */
+static bfs_err_t DeleteGuard(void *ctx, uint32_t ino, uint32_t type)
+{
+    delete_guard_t *guard = ctx;
+    (void)type;
+    guard->in_use = InodeIsInUse(guard->h, ino);
+    return guard->in_use ? BFS_ERR_AGAIN : BFS_OK;
+}
+
 static bool HandlerIsInUse(const struct bfs_handler *h)
 {
     return h->lock_count != 0 || h->open_file_count != 0 ||
@@ -3050,20 +3064,12 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
                                     (BPTR)pkt->dp_Arg2, namebuf, &len,
                                     &parent_ino, h);
         if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        /* Look up to determine type */
-        uint32_t ino, type;
-        err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
-                             &ino, &type);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        if (InodeIsInUse(h, ino)) { res2 = ERROR_OBJECT_IN_USE; break; }
-
-        /* The core checks FIBF_DELETE on the inode it reads anyway. */
-        if (type == BFS_INODE_DIR)
-            err = bfs_fs_rmdir_checked(&h->fs, parent_ino, namebuf, len, FIBF_DELETE);
-        else
-            err = bfs_fs_delete_file_checked(&h->fs, parent_ino, namebuf, len,
-                                             FIBF_DELETE);
-
+        /* One lookup in the core; the guard refuses an object in use, and the
+         * core checks FIBF_DELETE on the inode it reads anyway. */
+        delete_guard_t guard = { h, false };
+        err = bfs_fs_delete_object_checked(&h->fs, parent_ino, namebuf, len,
+                                           FIBF_DELETE, DeleteGuard, &guard);
+        if (guard.in_use) { res2 = ERROR_OBJECT_IN_USE; break; }
         if (err == BFS_ERR_PROTECTED) { res2 = ERROR_DELETE_PROTECTED; break; }
         if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
         res1 = DOSTRUE;
