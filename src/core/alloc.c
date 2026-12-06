@@ -1070,6 +1070,8 @@ bfs_err_t bfs_freespace_free(bfs_freespace_t *fs, bfs_blk_t start, uint32_t coun
     if (fs->reserve_count > BFS_ALLOC_RESERVE_SIZE) return BFS_ERR_CORRUPT;
     fs->last_error = BFS_OK;
     bfs_blk_t end = start + count;
+    /* A freed block's deferred image must never reach it. */
+    bfs_bio_discard_deferred_range(fs->tree.bio, start, count);
 
     if (count == 1) {
         bool handled;

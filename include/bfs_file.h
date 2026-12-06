@@ -41,10 +41,22 @@ typedef struct {
     uint32_t            view_pending_version;
     // cppcheck-suppress unusedStructMember
     bool                view_valid;
+    /* The block this handle allocated last and the transaction it was
+     * allocated in. While both match, a partial write to it may stay in the
+     * cache (docs/plans/bfs-data-block-deferral-v1.md). */
+    // cppcheck-suppress unusedStructMember
+    bfs_blk_t           deferred_blk;
+    // cppcheck-suppress unusedStructMember
+    uint64_t            deferred_txn;
 } bfs_file_t;
 
 /* Open a file by inode number. Reads its extent mapping and size from the inode. */
 bfs_err_t bfs_file_open(bfs_file_t *f, bfs_fs_t *fs, uint32_t inode_nr);
+
+/* Write the partial block this handle holds in the cache, if any. Call it
+ * when the handle is closed; the next commit would write the block otherwise.
+ * On failure the block stays held for the commit to retry. */
+bfs_err_t bfs_file_release_deferred(bfs_file_t *f);
 
 /* Open a file from an explicitly selected immutable inode tree. This is for
  * read-only namespace views such as snapshots; mutation APIs reject it. */

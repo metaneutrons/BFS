@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * BFS — Block read cache (LRU, write-through except deferred B-tree nodes)
+ * BFS — Block read cache (LRU, write-through except deferred blocks)
  */
 
 #include "bfs_cache.h"
@@ -81,17 +81,20 @@ static void cache_note_mutation(bfs_cache_t *cache)
         cache->mutation_epoch++;
 }
 
-/* Complete and write a dirty node image. On failure the image stays dirty:
- * it is the only copy of the transaction's node. */
+/* Complete and write a dirty node or data image. On failure the image stays
+ * dirty: it is the only copy of the transaction's block. A data image has no
+ * finalize and never counts as a node with a valid CRC. */
 static bfs_err_t cache_write_back(bfs_cache_t *c, bfs_cache_slot_t *slot)
 {
     cache_note_mutation(c);
-    bfs_err_t err = slot->finalize(slot->layout, c->bio.block_size, slot->data);
+    bfs_err_t err = slot->finalize
+                        ? slot->finalize(slot->layout, c->bio.block_size, slot->data)
+                        : BFS_OK;
     if (err == BFS_OK) err = bfs_bio_write(c->dev, slot->blk, slot->data);
     if (err != BFS_OK) return err;
     slot->dirty = false;
     c->dirty_count--;
-    slot->node_crc_valid = true;
+    slot->node_crc_valid = slot->finalize != NULL;
     slot->node_structure_valid = false;
     return BFS_OK;
 }
@@ -251,14 +254,16 @@ static bfs_err_t cache_write_blocks(bfs_bio_t *bio, bfs_blk_t blk, uint32_t coun
 
 /* Keep a node image dirty. Its CRC is not computed yet, so the slot is marked
  * as a trusted node: readers skip the CRC check but still validate the
- * structure. The image is copied from buf, or with adopt the slot exchanges
- * its buffer for *adopt. Every slot, scratch and adopted buffer is a
- * block-size heap allocation, so they are interchangeable. */
+ * structure. A data image (no finalize) is never marked as a node. The image
+ * is copied from buf, or with adopt the slot exchanges its buffer for *adopt.
+ * Every slot, scratch and adopted buffer is a block-size heap allocation, so
+ * they are interchangeable. */
 static bfs_err_t cache_hold_node(bfs_cache_t *c, bfs_blk_t blk, const void *buf,
                                  void **adopt, bfs_node_finalize_fn finalize,
                                  const void *layout)
 {
-    if (!buf == !adopt) return BFS_ERR_INVAL;
+    /* Neither buffer zero-fills a data image. */
+    if ((buf && adopt) || (!buf && !adopt && finalize)) return BFS_ERR_INVAL;
     if (c->dirty_limit == 0) return BFS_ERR_UNSUPPORTED;
     cache_note_mutation(c);
     bfs_cache_slot_t *slot = cache_find(c, blk);
@@ -292,6 +297,8 @@ static bfs_err_t cache_hold_node(bfs_cache_t *c, bfs_blk_t blk, const void *buf,
     } else if (buf) {
         /* Every slot buffer was allocated with this cache's block_size. */
         memcpy(slot->data, buf, c->bio.block_size); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    } else {
+        memset(slot->data, 0, c->bio.block_size);
     }
     slot->age = ++c->clock;
     if (!slot->dirty) {
@@ -300,7 +307,7 @@ static bfs_err_t cache_hold_node(bfs_cache_t *c, bfs_blk_t blk, const void *buf,
     }
     slot->finalize = finalize;
     slot->layout = layout;
-    slot->node_crc_valid = true;
+    slot->node_crc_valid = finalize != NULL;
     slot->node_structure_valid = false;
     return BFS_OK;
 }
@@ -315,6 +322,40 @@ static bfs_err_t cache_adopt_node(bfs_bio_t *bio, bfs_blk_t blk, void **buf,
                                   bfs_node_finalize_fn finalize, const void *layout)
 {
     return cache_hold_node((bfs_cache_t *)bio, blk, NULL, buf, finalize, layout);
+}
+
+static bfs_err_t cache_defer_data(bfs_bio_t *bio, bfs_blk_t blk, const void *buf)
+{
+    return cache_hold_node((bfs_cache_t *)bio, blk, buf, NULL, NULL, NULL);
+}
+
+static bfs_err_t cache_write_back_block(bfs_bio_t *bio, bfs_blk_t blk)
+{
+    bfs_cache_t *c = (bfs_cache_t *)bio;
+    bfs_cache_slot_t *slot = cache_find(c, blk);
+    return slot && slot->dirty ? cache_write_back(c, slot) : BFS_OK;
+}
+
+static void *cache_modify_dirty_data(bfs_bio_t *bio, bfs_blk_t blk)
+{
+    bfs_cache_t *c = (bfs_cache_t *)bio;
+    bfs_cache_slot_t *slot = cache_find(c, blk);
+    if (!slot || !slot->dirty || slot->finalize) return NULL;
+    cache_note_mutation(c);
+    slot->age = ++c->clock;
+    return slot->data;
+}
+
+static void cache_discard_deferred_range(bfs_bio_t *bio, bfs_blk_t blk,
+                                         uint32_t count)
+{
+    bfs_cache_t *c = (bfs_cache_t *)bio;
+    for (uint32_t i = 0; i < c->num_slots && c->dirty_count > 0; i++) {
+        bfs_cache_slot_t *slot = &c->slots[i];
+        if (!slot->dirty || slot->blk < blk || slot->blk - blk >= count) continue;
+        cache_note_mutation(c);
+        cache_drop_slot(c, slot);
+    }
 }
 
 /* Write every dirty image in ascending block order. */
@@ -496,6 +537,10 @@ static const bfs_bio_ops_t cache_ops = {
     .adopt_node_block = cache_adopt_node,
     .flush_deferred = cache_flush_deferred,
     .discard_deferred = cache_discard_deferred,
+    .defer_data_block = cache_defer_data,
+    .write_back_block = cache_write_back_block,
+    .modify_dirty_data = cache_modify_dirty_data,
+    .discard_deferred_range = cache_discard_deferred_range,
     .read_blocks = cache_read_blocks,
     .write_blocks = cache_write_blocks,
     .peek_valid_node = cache_peek_valid_node,
