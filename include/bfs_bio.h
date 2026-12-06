@@ -99,6 +99,17 @@ typedef struct bfs_bio_ops {
      * failure *buf is unchanged and still the caller's. */
     bfs_err_t (*adopt_node_block)(bfs_bio_t *bio, bfs_blk_t blk, void **buf,
                                   bfs_node_finalize_fn finalize, const void *layout);
+    /* Optional, with the hooks above, all three together: the same write-back
+     * for data blocks that no committed superblock or snapshot references
+     * (docs/plans/bfs-data-block-deferral-v1.md). defer_data_block holds a
+     * copy of buf dirty, never as a validated node, and returns
+     * BFS_ERR_UNSUPPORTED when it cannot. write_back_block writes the dirty
+     * image of blk, if there is one; a failed image stays dirty.
+     * discard_deferred_range drops the dirty images of count blocks from blk
+     * without writing them. */
+    bfs_err_t (*defer_data_block)(bfs_bio_t *bio, bfs_blk_t blk, const void *buf);
+    bfs_err_t (*write_back_block)(bfs_bio_t *bio, bfs_blk_t blk);
+    void (*discard_deferred_range)(bfs_bio_t *bio, bfs_blk_t blk, uint32_t count);
 
     /* Optional: transfer count consecutive blocks in as few device requests
      * as the device allows. buf is ordinary caller memory; a backend with
@@ -292,6 +303,30 @@ static inline bfs_err_t bfs_bio_flush_deferred(bfs_bio_t *bio) {
 
 static inline void bfs_bio_discard_deferred(bfs_bio_t *bio, bfs_blk_t blk) {
     if (bfs_bio_can_defer_nodes(bio)) bio->ops->discard_deferred(bio, blk);
+}
+
+static inline bool bfs_bio_can_defer_data(const bfs_bio_t *bio) {
+    return bfs_bio_can_defer_nodes(bio) && bio->ops->defer_data_block &&
+           bio->ops->write_back_block && bio->ops->discard_deferred_range;
+}
+
+static inline bfs_err_t bfs_bio_defer_data(bfs_bio_t *bio, bfs_blk_t blk,
+                                           const void *buf) {
+    if (!bfs_bio_can_defer_data(bio)) return BFS_ERR_UNSUPPORTED;
+    if (!buf || blk >= bio->block_count) return BFS_ERR_INVAL;
+    return bio->ops->defer_data_block(bio, blk, buf);
+}
+
+static inline bfs_err_t bfs_bio_write_back_block(bfs_bio_t *bio, bfs_blk_t blk) {
+    if (!bfs_bio_can_defer_data(bio)) return BFS_OK;
+    if (blk >= bio->block_count) return BFS_ERR_INVAL;
+    return bio->ops->write_back_block(bio, blk);
+}
+
+static inline void bfs_bio_discard_deferred_range(bfs_bio_t *bio, bfs_blk_t blk,
+                                                  uint32_t count) {
+    if (bfs_bio_can_defer_data(bio) && count != 0)
+        bio->ops->discard_deferred_range(bio, blk, count);
 }
 
 static inline bool bfs_bio_can_modify_nodes(const bfs_bio_t *bio) {

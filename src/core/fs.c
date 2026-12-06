@@ -367,6 +367,8 @@ bfs_err_t bfs_fs_queue_pending_free(bfs_fs_t *fs, bfs_blk_t blk)
         return BFS_ERR_CORRUPT;
     if (fs->pending_count >= bfs_fs_pending_cap(fs))
         return BFS_ERR_AGAIN;
+    /* The live transaction no longer references blk: drop a deferred image. */
+    bfs_bio_discard_deferred_range(fs->bio, blk, 1);
     bfs_fs_pending_items(fs)[fs->pending_count++] = blk;
     return BFS_OK;
 }
@@ -384,6 +386,8 @@ static bfs_err_t fs_defer_free(void *ctx, bfs_blk_t blk)
     if (fs->recovery_error != BFS_OK) return fs->recovery_error;
     if (fs->freespace.allocation_frozen) return BFS_ERR_AGAIN;
     if (fs->pending_count >= bfs_fs_pending_cap(fs)) return BFS_ERR_AGAIN;
+    /* Truncation retires data blocks here: drop a deferred image. */
+    bfs_bio_discard_deferred_range(fs->bio, blk, 1);
     bfs_fs_pending_items(fs)[fs->pending_count++] = blk;
     return BFS_OK;
 }

@@ -90,6 +90,30 @@ static bfs_err_t file_data_bio_write_blocks(bfs_bio_t *bio, bfs_blk_t blk,
     return err;
 }
 
+static bfs_err_t file_data_bio_defer(bfs_bio_t *bio, bfs_blk_t blk, const void *buf)
+{
+#ifdef BFS_PERF_PROBE
+    bfs_perf_probe_data_depth++;
+#endif
+    bfs_err_t err = bfs_bio_defer_data(bio, blk, buf);
+#ifdef BFS_PERF_PROBE
+    bfs_perf_probe_data_depth--;
+#endif
+    return err;
+}
+
+static bfs_err_t file_data_bio_write_back(bfs_bio_t *bio, bfs_blk_t blk)
+{
+#ifdef BFS_PERF_PROBE
+    bfs_perf_probe_data_depth++;
+#endif
+    bfs_err_t err = bfs_bio_write_back_block(bio, blk);
+#ifdef BFS_PERF_PROBE
+    bfs_perf_probe_data_depth--;
+#endif
+    return err;
+}
+
 static bfs_err_t file_handle_error(const bfs_file_t *f)
 {
     if (!f || !f->fs || !f->fs->mounted) return BFS_ERR_INVAL;
@@ -519,6 +543,59 @@ static bfs_err_t file_write_new_run(bfs_file_t *f, const uint8_t *input,
     return file_write_allocated_run(f, input, file_block, start, count, written);
 }
 
+/* Partial writes to a block this handle allocated in the live transaction
+ * may stay in the cache: no committed superblock or snapshot references the
+ * block, so the transaction decides whether the bytes survive either way
+ * (docs/plans/bfs-data-block-deferral-v1.md). The extent lookup returned
+ * blk, so a matching record is still mapped in the live state. */
+static bool file_may_defer(const bfs_file_t *f, bfs_blk_t blk, bool new_mapping,
+                           bool cow_block, uint32_t end_in_block)
+{
+    if (end_in_block >= f->fs->bio->block_size || cow_block ||
+        f->extents.data_checksums || !bfs_bio_can_defer_data(f->fs->bio))
+        return false;
+    return new_mapping ||
+           (blk == f->deferred_blk && f->deferred_txn == f->fs->live_txn_id);
+}
+
+/* Write the block this handle holds, if it is still held. The record is
+ * dropped either way; a failed block stays dirty for the commit to retry. */
+static bfs_err_t file_release_deferred_unlocked(bfs_file_t *f)
+{
+    bfs_blk_t blk = f->deferred_blk;
+    f->deferred_blk = BFS_BLK_NULL;
+    if (blk == BFS_BLK_NULL || f->deferred_txn != f->fs->live_txn_id)
+        return BFS_OK;
+    return file_data_bio_write_back(f->fs->bio, blk);
+}
+
+/* Write a data block, or hold it in the cache when defer is set. fresh marks
+ * a block this write allocated; it becomes the handle's record, after the
+ * block held before is written, so a handle holds at most one. */
+static bfs_err_t file_store_block(bfs_file_t *f, bfs_blk_t blk, const uint8_t *buf,
+                                  bool defer, bool fresh)
+{
+    if ((defer || fresh) && f->deferred_blk != blk) {
+        bfs_err_t err = file_release_deferred_unlocked(f);
+        if (err != BFS_OK) return err;
+    }
+    if (defer) {
+        bfs_err_t err = file_data_bio_defer(f->fs->bio, blk, buf);
+        if (err == BFS_OK) {
+            f->deferred_blk = blk;
+            f->deferred_txn = f->fs->live_txn_id;
+            return BFS_OK;
+        }
+        if (err != BFS_ERR_UNSUPPORTED) return err;
+    }
+    bfs_err_t err = file_data_bio_write(f->fs->bio, blk, buf);
+    if (err == BFS_OK && fresh) {
+        f->deferred_blk = blk;
+        f->deferred_txn = f->fs->live_txn_id;
+    }
+    return err;
+}
+
 static int32_t file_write_with_metadata_unlocked(
     bfs_file_t *f, const void *buf, uint32_t len,
     const file_write_metadata_t *metadata)
@@ -619,12 +696,15 @@ static int32_t file_write_with_metadata_unlocked(
         memcpy(blk_buf + blk_off, in, chunk);
 
         uint32_t crc = f->extents.data_checksums ? bfs_crc32(0, blk_buf, bs) : 0;
+        bool defer = file_may_defer(f, disk_blk, new_mapping, cow_block,
+                                    blk_off + chunk);
 
         if (new_mapping) {
-            err = file_data_bio_write(f->fs->bio, disk_blk, blk_buf);
+            err = file_store_block(f, disk_blk, blk_buf, defer, true);
             if (err == BFS_OK)
                 err = bfs_extent_map_block(&f->extents, file_blk, disk_blk, crc);
             if (err != BFS_OK) {
+                if (f->deferred_blk == disk_blk) f->deferred_blk = BFS_BLK_NULL;
                 if (f->extents.tree.free_sink_err != BFS_OK)
                     return file_finish_write(metadata, f, total, err);
                 bfs_err_t cleanup_err = bfs_freespace_free(&f->fs->freespace, disk_blk, 1);
@@ -672,7 +752,7 @@ static int32_t file_write_with_metadata_unlocked(
             }
             disk_blk = new_blk;
         } else {
-            err = file_data_bio_write(f->fs->bio, disk_blk, blk_buf);
+            err = file_store_block(f, disk_blk, blk_buf, defer, false);
             if (err != BFS_OK)
                 return file_finish_write(metadata, f, total, err);
         }
@@ -831,6 +911,9 @@ static bfs_err_t file_refresh_unlocked(bfs_file_t *f,
                                         f->unlinked, inode);
     if (err != BFS_OK) return err;
     current.offset = offset;
+    /* The record checks itself against the extent lookup, so it survives. */
+    current.deferred_blk = f->deferred_blk;
+    current.deferred_txn = f->deferred_txn;
     *f = current;
     file_inode_seed_store(seed, f, inode);
     return BFS_OK;
@@ -981,6 +1064,18 @@ int32_t bfs_file_append(bfs_file_t *f, const void *buf, uint32_t len)
                          : err;
     bfs_lock_unlock(&f->fs->lock);
     return result;
+}
+
+bfs_err_t bfs_file_release_deferred(bfs_file_t *f)
+{
+    if (!f || !f->fs || !f->fs->mounted) return BFS_ERR_INVAL;
+    bfs_lock_write(&f->fs->lock);
+    /* After a reload the held block was discarded with its transaction. */
+    bfs_err_t err = file_handle_error(f) == BFS_OK
+                        ? file_release_deferred_unlocked(f) : BFS_OK;
+    f->deferred_blk = BFS_BLK_NULL;
+    bfs_lock_unlock(&f->fs->lock);
+    return err;
 }
 
 bfs_err_t bfs_file_mark_unlinked(bfs_file_t *f)

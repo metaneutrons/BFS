@@ -7,10 +7,11 @@
  * search/insert/delete — caching them eliminates most disk reads.
  *
  * Write-through: writes update the cache entry if present but always
- * go to disk. The only exception are deferred B-tree nodes (opt-in, see
- * bfs_cache_set_deferred_node_limit): images of nodes that no committed
- * superblock or snapshot references stay dirty until the transaction commit
- * flushes them, so a crash can only lose state that was never published.
+ * go to disk. The only exception are deferred blocks (opt-in, see
+ * bfs_cache_set_deferred_node_limit): images of B-tree nodes and data blocks
+ * that no committed superblock or snapshot references stay dirty until the
+ * transaction commit flushes them, so a crash can only lose state that was
+ * never published.
  *
  * Slot count follows the AmigaOS "Buffers" mount option (de_NumBuffers in
  * DosEnvec), raised to bfs_cache_mount_slots' floor so that a directory of
@@ -49,7 +50,7 @@ typedef struct bfs_cache_slot {
     bool      node_crc_valid; /* cached node bytes have a valid CRC */
     bool      node_structure_valid;
     // cppcheck-suppress unusedStructMember
-    bool      dirty;          /* deferred node image not yet written */
+    bool      dirty;          /* deferred node or data image not yet written */
     bfs_node_validation_t node_validation;
     // cppcheck-suppress unusedStructMember
     bfs_node_finalize_fn finalize; /* completes a dirty image before writing */
@@ -75,7 +76,7 @@ typedef struct bfs_cache {
     uint64_t           mutation_epoch; /* changes before potentially visible writes */
     bool               retain_written_nodes;
     // cppcheck-suppress unusedStructMember
-    uint32_t           dirty_count;  /* slots holding deferred node images */
+    uint32_t           dirty_count;  /* slots holding deferred images */
     // cppcheck-suppress unusedStructMember
     uint32_t           dirty_limit;  /* 0: no deferred node writes */
     bfs_cache_scratch_slot_t scratch[BFS_CACHE_SCRATCH_SLOTS];
@@ -93,9 +94,9 @@ uint32_t bfs_cache_mount_slots(uint32_t buffers, uint32_t block_size);
  * default so ordinary write-through cache behavior remains unchanged. */
 void bfs_cache_set_node_write_retention(bfs_cache_t *cache, bool enabled);
 
-/* Hold up to limit deferred B-tree node images (at most half of the slots);
- * 0 disables deferral, which is the default. The oldest image is written
- * early when the limit is reached. */
+/* Hold up to limit deferred node and data images together (at most half of
+ * the slots); 0 disables deferral, which is the default. The oldest image is
+ * written early when the limit is reached. */
 void bfs_cache_set_deferred_node_limit(bfs_cache_t *cache, uint32_t limit);
 
 /* Destroy cache (free resident and retained scratch buffers). All filesystem,

@@ -2991,8 +2991,10 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
     case ACTION_END: {
         bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
         if (!FindOpenFile(h, f)) { res2 = ERROR_INVALID_LOCK; break; }
-        /* Delayed commits leave the change to the commit timer. */
-        bfs_err_t err = h->sync_commits ? CommitDirty(h) : BFS_OK;
+        /* A partial block held for this handle is written now; delayed
+         * commits leave the rest of the change to the commit timer. */
+        bfs_err_t err = bfs_file_release_deferred(f);
+        if (err == BFS_OK && h->sync_commits) err = CommitDirty(h);
         if (err == BFS_OK) SendPendingNotifications(h);
         FreeOpenFile(h, f);
         res1 = (err == BFS_OK) ? DOSTRUE : DOSFALSE;
