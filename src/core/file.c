@@ -558,6 +558,35 @@ static bfs_err_t file_write_new_run(bfs_file_t *f, const uint8_t *input,
     return file_write_allocated_run(f, input, file_block, start, count, written);
 }
 
+/* The bytes to write for one file block. A chunk that covers the whole block
+ * is written from the caller's buffer as is. Otherwise the chunk is merged
+ * into blk_buf: for a new mapping the bytes around it become zero, for an
+ * existing block blk_buf already holds its verified contents. */
+static const uint8_t *file_stage_block(uint8_t *blk_buf, const uint8_t *in,
+                                       uint32_t bs, uint32_t blk_off,
+                                       uint32_t chunk, bool new_mapping)
+{
+    if (blk_off == 0 && chunk == bs) return in;
+    if (new_mapping) {
+        memset(blk_buf, 0, blk_off);
+        memset(blk_buf + blk_off + chunk, 0, bs - blk_off - chunk);
+    }
+    memcpy(blk_buf + blk_off, in, chunk); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    return blk_buf;
+}
+
+/* Write one staged block. The caller's buffer goes through the multi-block
+ * path, which bounces memory the device cannot reach by DMA. */
+static bfs_err_t file_write_staged_block(bfs_fs_t *fs, bfs_blk_t blk,
+                                         const uint8_t *data)
+{
+    if (data == fs->scratch) return file_data_bio_write(fs->bio, blk, data);
+    uint32_t written = 0;
+    bfs_err_t err = file_data_bio_write_blocks(fs->bio, blk, 1, data, &written);
+    if (err == BFS_OK && written != 1) err = BFS_ERR_IO;
+    return err;
+}
+
 static int32_t file_write_with_metadata_unlocked(
     bfs_file_t *f, const void *buf, uint32_t len,
     const file_write_metadata_t *metadata)
@@ -636,7 +665,6 @@ static int32_t file_write_with_metadata_unlocked(
                 return file_finish_write(metadata, f, total,
                                          file_alloc_error(&f->fs->freespace));
             new_mapping = true;
-            memset(blk_buf, 0, bs);
         } else if (err != BFS_OK) {
             return file_finish_write(metadata, f, total, err);
         } else {
@@ -655,12 +683,12 @@ static int32_t file_write_with_metadata_unlocked(
             }
         }
 
-        memcpy(blk_buf + blk_off, in, chunk);
-
-        uint32_t crc = f->extents.data_checksums ? bfs_crc32(0, blk_buf, bs) : 0;
+        const uint8_t *data = file_stage_block(blk_buf, in, bs, blk_off, chunk,
+                                               new_mapping);
+        uint32_t crc = f->extents.data_checksums ? bfs_crc32(0, data, bs) : 0;
 
         if (new_mapping) {
-            err = file_data_bio_write(f->fs->bio, disk_blk, blk_buf);
+            err = file_write_staged_block(f->fs, disk_blk, data);
             if (err == BFS_OK)
                 err = bfs_extent_map_block(&f->extents, file_blk, disk_blk, crc);
             if (err != BFS_OK) {
@@ -686,7 +714,7 @@ static int32_t file_write_with_metadata_unlocked(
                 return file_finish_write(metadata, f, total,
                                          file_alloc_error(&f->fs->freespace));
 
-            err = file_data_bio_write(f->fs->bio, new_blk, blk_buf);
+            err = file_write_staged_block(f->fs, new_blk, data);
             if (err != BFS_OK) {
                 bfs_err_t cleanup_err = bfs_freespace_free(&f->fs->freespace, new_blk, 1);
                 if (cleanup_err != BFS_OK) f->fs->recovery_error = cleanup_err;
@@ -711,7 +739,7 @@ static int32_t file_write_with_metadata_unlocked(
             }
             disk_blk = new_blk;
         } else {
-            err = file_data_bio_write(f->fs->bio, disk_blk, blk_buf);
+            err = file_write_staged_block(f->fs, disk_blk, data);
             if (err != BFS_OK)
                 return file_finish_write(metadata, f, total, err);
         }
