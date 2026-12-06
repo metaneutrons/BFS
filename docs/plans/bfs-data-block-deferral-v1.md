@@ -1,8 +1,10 @@
 # BFS deferred partial data blocks, v1
 
 Decision state: proposed on 6 December 2026 as P5 of the campaign without a
-format change; needs Fabian's acceptance before it is merged. No on-disk
-change. This is the separate design that
+format change. Fabian accepted the wider error reach described under
+*Strongest objection* on the same day, on the condition of a significant
+gain; the measurement below meets it (`APPEND_1K_256K` 25 % faster). No
+on-disk change. This is the separate design that
 `docs/plans/bfs-metadata-listing-performance-v1.md` (partial-block
 investigation, M4-A2) asks for before any dirty data block is held.
 
@@ -133,3 +135,10 @@ block stays cached) but not the write saving.
 arch-build, 16 interleaved compare runs against main. Pre-registered:
 `APPEND_1K_256K` improves; no phase is more than 10 % worse; lookup and the
 large transfers are not worse.
+
+Result of series `p5b` (6 December 2026, b9479d82 against main), BFS mean:
+`APPEND_1K_256K` 47.8 ms to 35.9 ms (−24.9 %, median ratio to PFS3 1.83 to
+1.37), `SMALL_READ_40` −14.6 %, `SMALL_CREATE_40` +4.7 % and
+`SMALL_DELETE_40` +6.4 % (both inside their run-to-run spread),
+`APPEND_4K_1M` +8.6 % with PFS3 +7 % in the same runs, lookup and the large
+transfers within ±2.5 %, listings within ±5 %. The rule is met.
