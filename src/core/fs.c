@@ -675,7 +675,7 @@ bfs_err_t bfs_fs_reserve(bfs_fs_t *fs, uint32_t items)
         bfs_lock_unlock(&fs->lock);
         return err;
     }
-    uint64_t available = (uint64_t)fs->freespace.total_free +
+    uint64_t available = (uint64_t)bfs_freespace_free_blocks(&fs->freespace) +
                          fs->pending_count + fs->freespace.reserve_count;
     if (fs->freespace.sb) available += bfs_be32(fs->freespace.sb->emergency_count);
     bfs_lock_unlock(&fs->lock);

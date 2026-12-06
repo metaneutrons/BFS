@@ -461,7 +461,10 @@ static void test_write_sidecar_real_growth_counts_and_data(void)
     TEST_ASSERT_EQ(bfs_write_probe_counters.inode_read_calls, 255u);
     TEST_ASSERT_EQ(bfs_write_probe_counters.inode_write_calls, 0u);
     TEST_ASSERT_EQ(bfs_write_probe_counters.extent_map_calls, 256u);
-    TEST_ASSERT_EQ(bfs_write_probe_counters.freespace_goal_calls, 256u);
+    /* Block 0 has no goal. Every later goal search takes a data run of
+     * BFS_DATA_RUN_BLOCKS, which serves the following appends. */
+    TEST_ASSERT_EQ(bfs_write_probe_counters.freespace_goal_calls,
+                   1u + (255u + BFS_DATA_RUN_BLOCKS - 1u) / BFS_DATA_RUN_BLOCKS);
     TEST_ASSERT_EQ(bfs_write_probe_counters.inode_read_calls,
                    bfs_perf_probe_counters.inode_read_calls);
     TEST_ASSERT_EQ(bfs_write_probe_counters.extent_map_calls,

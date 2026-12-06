@@ -3297,7 +3297,7 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
                 ID_VALIDATING;
             id->id_NumBlocks = bio->block_count;
             id->id_NumBlocksUsed = h->fs.mounted ?
-                (bio->block_count - h->fs.freespace.total_free) : 0;
+                (bio->block_count - bfs_freespace_free_blocks(&h->fs.freespace)) : 0;
             id->id_BytesPerBlock = bio->block_size;
             id->id_DiskType = h->fs.mounted ? BFS_SB_MAGIC : ID_UNREADABLE_DISK;
             id->id_VolumeNode = MKBADDR(h->volnode);
@@ -3845,7 +3845,7 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
                 ID_VALIDATING;
             id->id_NumBlocks = bio->block_count;
             id->id_NumBlocksUsed = h->fs.mounted ?
-                (bio->block_count - h->fs.freespace.total_free) : 0;
+                (bio->block_count - bfs_freespace_free_blocks(&h->fs.freespace)) : 0;
             id->id_BytesPerBlock = bio->block_size;
             id->id_DiskType = h->fs.mounted ? BFS_SB_MAGIC : ID_UNREADABLE_DISK;
             id->id_VolumeNode = MKBADDR(h->volnode);
