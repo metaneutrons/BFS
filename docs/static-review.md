@@ -34,6 +34,11 @@ Eight bounded copies were independently reported by Flawfinder and Opengrep:
 | `txn.c`, reclamation batch | Count is checked against source capacity and `SIZE_MAX`; destination allocation and copy use the same size. |
 | `test_cache.c`, two BIO transfers | The BIO contract supplies a full block; source/destination rows have exactly that size and the row index is checked. |
 
+The block copies of B-tree entries in leaf and internal splits and in leaf
+merges (`btree.c`) are annotated the same way: their counts come from validated
+nodes and never exceed the node capacity, and source and destination are whole
+node buffers of the tree.
+
 Each copy has a local proof comment and call-scoped annotations. The Opengrep
 annotation names only `c_buffer_rule-memcpy-CopyMemory`; other rules remain
 enabled. Flawfinder's separate `execl` finding in `test_fsck.c` is also local:
