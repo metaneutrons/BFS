@@ -487,9 +487,52 @@ static void test_walk_reports_and_rejects(void)
     fixture_close(&f);
 }
 
+/* remove_at takes the entry at a looked-up position and falls back to a
+ * search when that position holds another name of the same hash. */
+static void test_remove_at_position(void)
+{
+    fixture_t f;
+    TEST_ASSERT(fixture_open(&f, 4096, 1024));
+    int failures_before = test_fail_count;
+    insert_collision_triple(&f, 100);
+    if (test_fail_count != failures_before) return;
+    uint32_t ino, type;
+    bfs_dir_pos_t pos0, pos1;
+    TEST_ASSERT_EQ(bfs_dir_lookup_pos(&f.dt, DIR_INO, collision_triple[0], 9, &ino, &type,
+                                      &pos0), BFS_OK);
+    TEST_ASSERT_EQ(bfs_dir_lookup_pos(&f.dt, DIR_INO, collision_triple[1], 9, &ino, &type,
+                                      &pos1), BFS_OK);
+
+    /* Matching position, any case of the name. */
+    TEST_ASSERT_EQ(bfs_dir_remove_at(&f.dt, DIR_INO, "K001AB539", 9, &pos1), BFS_OK);
+    TEST_ASSERT_EQ(bfs_dir_lookup(&f.dt, DIR_INO, collision_triple[1], 9, &ino, &type),
+                   BFS_ERR_NOTFOUND);
+    /* Stale position: pos1 is free now, pos0 holds another name. */
+    TEST_ASSERT_EQ(bfs_dir_remove_at(&f.dt, DIR_INO, collision_triple[2], 9, &pos1), BFS_OK);
+    TEST_ASSERT_EQ(bfs_dir_lookup(&f.dt, DIR_INO, collision_triple[2], 9, &ino, &type),
+                   BFS_ERR_NOTFOUND);
+    TEST_ASSERT_EQ(bfs_dir_insert(&f.dt, DIR_INO, collision_triple[1], 9, 101,
+                                  BFS_INODE_FILE), BFS_OK);
+    TEST_ASSERT_EQ(bfs_dir_lookup_pos(&f.dt, DIR_INO, collision_triple[1], 9, &ino, &type,
+                                      &pos1), BFS_OK);
+    TEST_ASSERT_EQ(bfs_dir_remove_at(&f.dt, DIR_INO, collision_triple[1], 9, &pos0), BFS_OK);
+    TEST_ASSERT_EQ(bfs_dir_lookup(&f.dt, DIR_INO, collision_triple[0], 9, &ino, &type),
+                   BFS_OK);
+    TEST_ASSERT_EQ(ino, 100u);
+    /* A name that is gone everywhere. */
+    TEST_ASSERT_EQ(bfs_dir_remove_at(&f.dt, DIR_INO, collision_triple[1], 9, &pos1),
+                   BFS_ERR_NOTFOUND);
+    TEST_ASSERT_EQ(bfs_dir_remove_at(&f.dt, DIR_INO, collision_triple[0], 9, &pos0), BFS_OK);
+    bool maybe = true;
+    TEST_ASSERT_EQ(bfs_dir_may_have_entries(&f.dt, DIR_INO, &maybe), BFS_OK);
+    TEST_ASSERT(!maybe);
+    fixture_close(&f);
+}
+
 TEST_SUITE_BEGIN("Directory records")
     TEST_RUN(test_collision_ordinals);
     TEST_RUN(test_collision_ordinal_reuse);
+    TEST_RUN(test_remove_at_position);
     TEST_RUN(test_resume_after_removed_entry);
     TEST_RUN(test_long_names_1k);
     TEST_RUN(test_long_names_4k);
