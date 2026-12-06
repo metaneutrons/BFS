@@ -21,16 +21,18 @@ static void test_publication_stays_pending_until_commit(void)
     bfs_file_t file;
     TEST_ASSERT_EQ(bfs_file_open(&file, &f.fs, ino), BFS_OK);
 
-    /* The first publication in the transaction writes the tree. */
-    write_chunks(&file, 0, 1);
-    TEST_ASSERT_EQ(tree_size(&f.fs, ino), WB_CHUNK);
+    /* Creation wrote the tree and left a clean copy, so the first write in
+     * the same transaction already stays pending. */
     TEST_ASSERT_EQ(pending_count(&f.fs, false), 1);
     TEST_ASSERT_EQ(pending_count(&f.fs, true), 0);
+    write_chunks(&file, 0, 1);
+    TEST_ASSERT_EQ(tree_size(&f.fs, ino), 0);
+    TEST_ASSERT_EQ(pending_count(&f.fs, true), 1);
 
     /* Later ones stay pending; readers see them. */
     write_chunks(&file, 1, 3);
     check_used(&f.fs);
-    TEST_ASSERT_EQ(tree_size(&f.fs, ino), WB_CHUNK);
+    TEST_ASSERT_EQ(tree_size(&f.fs, ino), 0);
     TEST_ASSERT_EQ(read_size(&f.fs, ino), 4 * WB_CHUNK);
     TEST_ASSERT_EQ(pending_count(&f.fs, true), 1);
     check_contents(&f.fs, ino, 4);
@@ -139,6 +141,46 @@ static void test_full_table_writes_through(void)
     fixture_close(&f);
 }
 
+/* Files written once each fill the table with newer copies. A file written
+ * after them still gets a slot: the oldest copy goes back to the tree. */
+static void test_dirty_table_makes_room_for_a_new_file(void)
+{
+    enum { FILES = BFS_INODE_PENDING_SLOTS };
+    wb_fixture_t f;
+    TEST_ASSERT(fixture_open(&f));
+    uint32_t inos[FILES];
+    for (uint32_t i = 0; i < FILES; i++) {
+        char name[8] = { 'd', (char)('0' + i / 10u), (char)('0' + i % 10u), 0 };
+        inos[i] = create_file(&f, name);
+        TEST_ASSERT(inos[i] != 0);
+        bfs_file_t file;
+        TEST_ASSERT_EQ(bfs_file_open(&file, &f.fs, inos[i]), BFS_OK);
+        write_chunks(&file, i, 1);
+    }
+    TEST_ASSERT_EQ(pending_count(&f.fs, true), FILES);
+    TEST_ASSERT_EQ(tree_size(&f.fs, inos[0]), 0);
+
+    uint32_t big = create_file(&f, "big");
+    TEST_ASSERT(big != 0);
+    TEST_ASSERT_EQ(tree_size(&f.fs, inos[0]), WB_CHUNK);
+    TEST_ASSERT_EQ(pending_count(&f.fs, true), FILES - 1u);
+    check_used(&f.fs);
+    bfs_file_t file;
+    TEST_ASSERT_EQ(bfs_file_open(&file, &f.fs, big), BFS_OK);
+    write_chunks(&file, 0, 4);
+    TEST_ASSERT_EQ(tree_size(&f.fs, big), 0);
+    TEST_ASSERT_EQ(read_size(&f.fs, big), 4 * WB_CHUNK);
+    TEST_ASSERT_EQ(read_size(&f.fs, inos[0]), WB_CHUNK);
+
+    TEST_ASSERT_EQ(bfs_fs_sync(&f.fs), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_unmount(&f.fs), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_mount(&f.fs, f.bio), BFS_OK);
+    check_contents(&f.fs, big, 4);
+    for (uint32_t i = 0; i < FILES; i++)
+        TEST_ASSERT_EQ(read_size(&f.fs, inos[i]), WB_CHUNK);
+    fixture_close(&f);
+}
+
 static void test_snapshot_includes_pending_copies(void)
 {
     wb_fixture_t f;
@@ -238,6 +280,7 @@ TEST_SUITE_BEGIN("Inode write-back")
     TEST_RUN(test_second_handle_sees_pending_state);
     TEST_RUN(test_other_writer_supersedes_pending_copy);
     TEST_RUN(test_full_table_writes_through);
+    TEST_RUN(test_dirty_table_makes_room_for_a_new_file);
     TEST_RUN(test_snapshot_includes_pending_copies);
     TEST_RUN(test_copy_from_an_older_transaction_is_not_reused);
     TEST_RUN(test_sorted_reads_return_pending_copies);

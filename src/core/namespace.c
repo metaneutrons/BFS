@@ -237,7 +237,9 @@ static bfs_err_t fs_create_file_unlocked(bfs_fs_t *fs, uint32_t parent_ino,
         stamp_fn(stamp_context, &stamp);
         bfs_inode_apply_stamp(&inode, &stamp, true);
     }
-    err = bfs_inode_write(&fs->inode_tree, ino, &inode);
+    /* The new inode starts in the pending table, so the first write to the
+     * file in this transaction updates the copy, not the tree. */
+    err = bfs_inode_publish(&fs->inode_tree, ino, &inode);
     if (err != BFS_OK) {
         fs_release_ino_if_last(fs, ino);
         return err;

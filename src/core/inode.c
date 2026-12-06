@@ -110,8 +110,32 @@ static void pending_drop(const bfs_btree_t *tree, uint32_t ino)
     }
 }
 
-/* A free slot, else one whose copy equals the tree, else NULL. */
-static bfs_inode_pending_slot_t *pending_take(const bfs_btree_t *tree)
+/* Write a newer copy into the tree. The copy's path was written in this
+ * transaction, so the update needs no deferred-free headroom
+ * (bfs_btree_update_path_headroom). */
+static bfs_err_t pending_write_back(bfs_btree_t *tree,
+                                    const bfs_inode_pending_slot_t *slot)
+{
+    uint32_t key = bfs_be32(slot->ino);
+#ifdef BFS_PERF_WRITE_DETAIL
+    bfs_write_probe_sample_t sample = bfs_write_probe_begin(
+        BFS_WRITE_PROBE_INODE_WRITE);
+#endif
+    bfs_err_t err = validate_inode(tree, slot->ino, &slot->inode, false) == BFS_OK
+                        ? bfs_btree_update_path_headroom(tree, &key, &slot->inode)
+                        : BFS_ERR_INVAL;
+#ifdef BFS_PERF_WRITE_DETAIL
+    bfs_write_probe_end(&sample);
+#endif
+    return err;
+}
+
+/* A free slot, else one whose copy equals the tree, else the next slot in
+ * turn after its newer copy is written back. NULL if that write fails; the
+ * copy then stays, as it is still the newest state. Without the write-back,
+ * files written once each would fill the table with newer copies and leave
+ * no slot for a file that is written many times. */
+static bfs_inode_pending_slot_t *pending_take(bfs_btree_t *tree)
 {
     bfs_inode_pending_t *pending = tree->inode_pending;
     bfs_inode_pending_slot_t *clean = NULL;
@@ -119,7 +143,13 @@ static bfs_inode_pending_slot_t *pending_take(const bfs_btree_t *tree)
         if (pending->slot[i].ino == 0) return &pending->slot[i];
         if (!clean && !pending->slot[i].dirty) clean = &pending->slot[i];
     }
-    return clean;
+    if (clean) return clean;
+    bfs_inode_pending_slot_t *victim = &pending->slot[pending->victim];
+    pending->victim = (pending->victim + 1u) % BFS_INODE_PENDING_SLOTS;
+    if (pending_write_back(tree, victim) != BFS_OK) return NULL;
+    victim->dirty = false;
+    pending->version++;
+    return victim;
 }
 
 /* A write or delete through any other path supersedes the pending copy once
@@ -402,19 +432,7 @@ bfs_err_t bfs_inode_flush_pending(bfs_btree_t *tree)
         memset(&tree->inode_pending->slot[i], 0, sizeof(slot));
         if (slot.ino != 0) tree->inode_pending->used--;
         if (slot.ino == 0 || !slot.dirty || result != BFS_OK) continue;
-        /* The copy's path was written in this transaction, so the update
-         * needs no deferred-free headroom (bfs_btree_update_path_headroom). */
-        uint32_t key = bfs_be32(slot.ino);
-#ifdef BFS_PERF_WRITE_DETAIL
-        bfs_write_probe_sample_t sample = bfs_write_probe_begin(
-            BFS_WRITE_PROBE_INODE_WRITE);
-#endif
-        result = validate_inode(tree, slot.ino, &slot.inode, false) == BFS_OK
-                     ? bfs_btree_update_path_headroom(tree, &key, &slot.inode)
-                     : BFS_ERR_INVAL;
-#ifdef BFS_PERF_WRITE_DETAIL
-        bfs_write_probe_end(&sample);
-#endif
+        result = pending_write_back(tree, &slot);
     }
     return result;
 }

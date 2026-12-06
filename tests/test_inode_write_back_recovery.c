@@ -254,9 +254,10 @@ static void test_written_back_leaf_on_the_node_cache(void)
     write_chunks(&file, 0, 3);
     TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
 
-    /* First publication, then enough other changes to write dirty nodes back,
-     * then a pending copy. */
-    write_chunks(&file, 3, 1);
+    /* First publication and a pending copy, which the creates below cannot
+     * evict, then enough other changes to write dirty nodes back, then a
+     * newer pending copy. */
+    write_chunks(&file, 3, 2);
     TEST_ASSERT(create_named_files(&fs, 'q', 400, UINT32_MAX, NULL));
     TEST_ASSERT_EQ(bfs_file_truncate(&file, WB_CHUNK), BFS_OK);
     TEST_ASSERT_EQ(pending_count(&fs, true), 1);
