@@ -27,6 +27,20 @@ typedef struct {
     uint64_t            recovery_generation;
     // cppcheck-suppress unusedStructMember
     bool                unlinked;  /* retained POSIX orphan; see mark_unlinked */
+    /* The inode as last read from inode_tree, valid while the tree's root,
+     * generation and pending-inode version are unchanged. Every inode change
+     * moves one of the three, so a matching view equals a fresh read.
+     * Maintained by file.c only. */
+    // cppcheck-suppress unusedStructMember
+    bfs_inode_t         view;
+    // cppcheck-suppress unusedStructMember
+    bfs_blk_t           view_root;
+    // cppcheck-suppress unusedStructMember
+    uint32_t            view_generation;
+    // cppcheck-suppress unusedStructMember
+    uint32_t            view_pending_version;
+    // cppcheck-suppress unusedStructMember
+    bool                view_valid;
     /* The block this handle allocated last and the transaction it was
      * allocated in. While both match, a partial write to it may stay in the
      * cache (docs/plans/bfs-data-block-deferral-v1.md). */
@@ -54,6 +68,19 @@ bfs_err_t bfs_file_open_readonly_view(bfs_file_t *f, bfs_fs_t *fs,
  * Returns bytes read (>=0), or negative bfs_err_t on error if no bytes were read. */
 int32_t bfs_file_read(bfs_file_t *f, void *buf, uint32_t len);
 
+/* bfs_file_read with an access check in the same locked operation: after the
+ * handle is refreshed, the read fails with BFS_ERR_PROTECTED if the current
+ * inode's protection word has any bit of protection_deny set, before any data
+ * is read or the offset moves. Argument and refresh errors take precedence.
+ * A zero mask makes this bfs_file_read. */
+int32_t bfs_file_read_checked(bfs_file_t *f, void *buf, uint32_t len,
+                              uint32_t protection_deny);
+
+/* The protection word of the inode this handle was opened from or last
+ * refreshed to. Meant for the check right after bfs_file_open; later changes
+ * by other handles are seen only after the next locked operation. */
+uint32_t bfs_file_protection(const bfs_file_t *f);
+
 /* Write 'len' bytes at current offset. Extends file if needed. Returns
  * BFS_ERR_UNSUPPORTED on a read-only mount. */
 int32_t bfs_file_write(bfs_file_t *f, const void *buf, uint32_t len);
@@ -76,8 +103,9 @@ int32_t bfs_file_write_with_stamp(bfs_file_t *f, const void *buf, uint32_t len,
  * protection_deny set. This also applies to len == 0. Invalid arguments
  * (including len > INT32_MAX), a read-only mount and handle, recovery or
  * inode-lookup errors take precedence; the file-size limit and resource errors
- * are reported only for permitted writes. Nothing is cached between calls:
- * every call checks the inode it is about to write. A zero mask makes this
+ * are reported only for permitted writes. Every call checks the inode it is
+ * about to write; a view kept in the handle is used only while the inode tree
+ * shows no change since it was read. A zero mask makes this
  * bfs_file_write_with_stamp. */
 int32_t bfs_file_write_checked(bfs_file_t *f, const void *buf, uint32_t len,
                                bfs_inode_stamp_fn stamp_fn, void *stamp_context,
