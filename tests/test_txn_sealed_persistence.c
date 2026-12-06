@@ -462,6 +462,9 @@ static bool sf_fixture_init(sf_fixture_t *fixture, uint32_t options,
     if (bfs_file_write(&file, fixture->expected, sizeof(fixture->expected)) !=
         (int32_t)sizeof(fixture->expected))
         goto fail;
+    /* The new inode is pending (bfs_inode_publish); write it now, so the
+     * traced commit holds only the commit's own writes. */
+    if (bfs_inode_flush_pending(&fixture->fs.inode_tree) != BFS_OK) goto fail;
 
     uint64_t root_txn = 0;
     if (fixture->fs.freespace.tree.height != 1 ||

@@ -596,6 +596,201 @@ static bfs_err_t alloc_data_at_goal(bfs_freespace_t *fs, bfs_blk_t goal,
     return take_free_range(fs, start, length, goal, count, true, &fs->data_roving);
 }
 
+/* ── Data runs ─────────────────────────────────────────────── */
+
+/* Data runs are taken only while the tree holds this much beyond the global
+ * reserve, and all of them are returned once it holds less. */
+#define BFS_DATA_RUN_MARGIN (2u * BFS_DATA_RUN_SLOTS * BFS_DATA_RUN_BLOCKS)
+
+static bool data_runs_overlap(const bfs_freespace_t *fs, bfs_blk_t start,
+                              uint32_t count)
+{
+    for (uint32_t i = 0; i < BFS_DATA_RUN_SLOTS; i++) {
+        const bfs_data_run_t *run = &fs->data_runs[i];
+        if (run->count != 0 && run->next - start < count) return true;
+        if (run->count != 0 && start - run->next < run->count) return true;
+    }
+    return false;
+}
+
+static bool data_runs_tight(const bfs_freespace_t *fs, uint32_t count)
+{
+    return (uint64_t)fs->total_free <
+        (uint64_t)fs->global_reserve + BFS_DATA_RUN_MARGIN + count;
+}
+
+/* Serve [goal, goal + count) from the run that continues at goal. */
+static bool take_from_data_run(bfs_freespace_t *fs, bfs_blk_t goal,
+                               uint32_t count)
+{
+    for (uint32_t i = 0; i < BFS_DATA_RUN_SLOTS; i++) {
+        bfs_data_run_t *run = &fs->data_runs[i];
+        if (run->count < count || run->next != goal) continue;
+        run->next += count;
+        run->count -= count;
+        fs->data_run_blocks -= count;
+        return true;
+    }
+    return false;
+}
+
+static bfs_err_t release_data_run(bfs_freespace_t *fs, uint32_t slot)
+{
+    bfs_data_run_t run = fs->data_runs[slot];
+    if (run.count == 0) return BFS_OK;
+    if (run.count > fs->data_run_blocks) return BFS_ERR_CORRUPT;
+    fs->data_runs[slot].count = 0;
+    fs->data_run_blocks -= run.count;
+    bfs_err_t err = bfs_freespace_free(fs, run.next, run.count);
+    if (err != BFS_OK) {
+        fs->data_runs[slot] = run;
+        fs->data_run_blocks += run.count;
+    }
+    return err;
+}
+
+static bfs_err_t release_data_run_at(bfs_freespace_t *fs, bfs_blk_t goal)
+{
+    for (uint32_t i = 0; i < BFS_DATA_RUN_SLOTS; i++) {
+        if (fs->data_runs[i].count != 0 && fs->data_runs[i].next == goal)
+            return release_data_run(fs, i);
+    }
+    return BFS_OK;
+}
+
+static bfs_err_t release_data_runs(bfs_freespace_t *fs)
+{
+    for (uint32_t i = 0; i < BFS_DATA_RUN_SLOTS; i++) {
+        bfs_err_t err = release_data_run(fs, i);
+        if (err != BFS_OK) return err;
+    }
+    return BFS_OK;
+}
+
+bfs_err_t bfs_freespace_retire_data_runs(bfs_freespace_t *fs,
+                                         bfs_data_run_undo_t *undo)
+{
+    if (!fs || !undo || fs->reserve_count > BFS_ALLOC_RESERVE_SIZE)
+        return BFS_ERR_INVAL;
+    /* Both arrays hold BFS_DATA_RUN_SLOTS runs. */
+    memcpy(undo->runs, fs->data_runs, sizeof(undo->runs)); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    undo->blocks = fs->data_run_blocks;
+    undo->reserve_count = fs->reserve_count;
+    undo->moved = 0;
+    undo->restorable = true;
+    for (uint32_t i = 0; i < BFS_DATA_RUN_SLOTS; i++) {
+        bfs_data_run_t *run = &fs->data_runs[i];
+        if (run->count == 0) continue;
+        if (run->count > fs->data_run_blocks ||
+            run->count > BFS_DATA_RUN_BLOCKS) return BFS_ERR_CORRUPT;
+        if (run->count > BFS_ALLOC_RESERVE_SIZE - fs->reserve_count) {
+            undo->restorable = false;
+            bfs_err_t err = release_data_run(fs, i);
+            if (err != BFS_OK) return err;
+            continue;
+        }
+        /* Highest first, so the reserve return sees one ascending run. */
+        for (uint32_t block = run->count; block > 0; block--) {
+            undo->displaced[undo->moved++] = fs->reserve[fs->reserve_count];
+            fs->reserve[fs->reserve_count++] = run->next + block - 1;
+        }
+        fs->data_run_blocks -= run->count;
+        run->count = 0;
+    }
+    return BFS_OK;
+}
+
+/* True if the reserve still ends with exactly the blocks retire moved. */
+static bool reserve_holds_retired_runs(const bfs_freespace_t *fs,
+                                       const bfs_data_run_undo_t *undo)
+{
+    if (fs->reserve_count > BFS_ALLOC_RESERVE_SIZE ||
+        fs->reserve_count != undo->reserve_count + undo->moved ||
+        fs->data_run_blocks != 0)
+        return false;
+    uint32_t index = undo->reserve_count;
+    for (uint32_t i = 0; i < BFS_DATA_RUN_SLOTS; i++) {
+        const bfs_data_run_t *run = &undo->runs[i];
+        for (uint32_t block = run->count; block > 0; block--) {
+            if (index >= fs->reserve_count ||
+                fs->reserve[index++] != run->next + block - 1)
+                return false;
+        }
+    }
+    return index == fs->reserve_count;
+}
+
+void bfs_freespace_restore_data_runs(bfs_freespace_t *fs,
+                                     const bfs_data_run_undo_t *undo)
+{
+    if (!fs || !undo || !undo->restorable || undo->moved == 0 ||
+        !reserve_holds_retired_runs(fs, undo))
+        return;
+    for (uint32_t i = 0; i < undo->moved; i++)
+        fs->reserve[undo->reserve_count + i] = undo->displaced[i];
+    fs->reserve_count = undo->reserve_count;
+    /* Both arrays hold BFS_DATA_RUN_SLOTS runs. */
+    memcpy(fs->data_runs, undo->runs, sizeof(undo->runs)); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    fs->data_run_blocks = undo->blocks;
+}
+
+/* The slot for a new run: a free one, else the oldest, returned first. */
+static bfs_err_t claim_data_run_slot(bfs_freespace_t *fs, uint32_t *slot)
+{
+    for (uint32_t i = 0; i < BFS_DATA_RUN_SLOTS; i++) {
+        if (fs->data_runs[i].count == 0) {
+            *slot = i;
+            return BFS_OK;
+        }
+    }
+    *slot = fs->data_run_victim % BFS_DATA_RUN_SLOTS;
+    fs->data_run_victim = *slot + 1;
+    return release_data_run(fs, *slot);
+}
+
+/* Data-run bookkeeping before an allocation of count blocks at goal
+ * (BFS_BLK_NULL for metadata or no goal). A request that continues a run and
+ * fits in it is served from it. A longer one takes the run back into the
+ * tree, so the goal search finds the contiguous range again. A tight tree gets
+ * every run back. Otherwise a single block at a goal claims the slot for the
+ * run it will take. */
+static bfs_err_t prepare_data_runs(bfs_freespace_t *fs, uint32_t count,
+                                   bfs_blk_t goal, uint32_t *run_slot,
+                                   bool *served)
+{
+    if (goal != BFS_BLK_NULL && take_from_data_run(fs, goal, count)) {
+        *served = true;
+        return BFS_OK;
+    }
+    bfs_err_t err = BFS_OK;
+    if (goal != BFS_BLK_NULL && count > 1) err = release_data_run_at(fs, goal);
+    if (err == BFS_OK && fs->data_run_blocks != 0 && data_runs_tight(fs, count))
+        err = release_data_runs(fs);
+    if (err == BFS_OK && goal != BFS_BLK_NULL && count == 1 &&
+        !data_runs_tight(fs, BFS_DATA_RUN_BLOCKS))
+        err = claim_data_run_slot(fs, run_slot);
+    return err;
+}
+
+/* Take count blocks at goal; with a claimed slot, first try a whole run and
+ * keep the blocks behind count in it. */
+static bfs_err_t alloc_data_at_goal_or_run(bfs_freespace_t *fs, bfs_blk_t goal,
+                                           uint32_t count, uint32_t run_slot)
+{
+    if (run_slot < BFS_DATA_RUN_SLOTS && count < BFS_DATA_RUN_BLOCKS) {
+        bfs_err_t err = alloc_data_at_goal(fs, goal, BFS_DATA_RUN_BLOCKS);
+        if (err != BFS_ERR_NOTFOUND) {
+            if (err == BFS_OK) {
+                fs->data_runs[run_slot].next = goal + count;
+                fs->data_runs[run_slot].count = BFS_DATA_RUN_BLOCKS - count;
+                fs->data_run_blocks += BFS_DATA_RUN_BLOCKS - count;
+            }
+            return err;
+        }
+    }
+    return alloc_data_at_goal(fs, goal, count);
+}
+
 static bfs_blk_t freespace_alloc_core(bfs_freespace_t *fs, uint32_t count,
                                       bool data, bfs_blk_t goal)
 {
@@ -610,6 +805,15 @@ static bfs_blk_t freespace_alloc_core(bfs_freespace_t *fs, uint32_t count,
         fs->last_error = BFS_ERR_CORRUPT;
         return BFS_BLK_NULL;
     }
+    uint32_t run_slot = BFS_DATA_RUN_SLOTS;
+    bool served = false;
+    bfs_err_t run_err = prepare_data_runs(fs, count, data ? goal : BFS_BLK_NULL,
+                                          &run_slot, &served);
+    if (run_err != BFS_OK) {
+        fs->last_error = run_err;
+        return BFS_BLK_NULL;
+    }
+    if (served) return goal;
     bfs_blk_t saved_roving = fs->roving;
     bfs_err_t refill_err = bfs_freespace_refill_reserve(fs);
     fs->roving = saved_roving;
@@ -643,7 +847,7 @@ static bfs_blk_t freespace_alloc_core(bfs_freespace_t *fs, uint32_t count,
         ULONG previous_phase = bfs_perf_probe_free_tree_phase_enter(
             BFS_PERF_FREE_TREE_PHASE_ALLOCATION_BODY);
 #endif
-        bfs_err_t goal_err = alloc_data_at_goal(fs, goal, count);
+        bfs_err_t goal_err = alloc_data_at_goal_or_run(fs, goal, count, run_slot);
 #ifdef BFS_PERF_PROBE
         bfs_perf_probe_free_tree_phase_leave(previous_phase);
 #endif
@@ -816,6 +1020,7 @@ static bfs_err_t validate_free_stock_range(const bfs_freespace_t *fs,
         if (i != ignore_reserve && fs->reserve[i] >= start && fs->reserve[i] < end)
             return BFS_ERR_EXISTS;
     }
+    if (data_runs_overlap(fs, start, count)) return BFS_ERR_EXISTS;
     if (fs->sb) {
         uint32_t ec = bfs_be32(fs->sb->emergency_count);
         if (ec > BFS_EMERGENCY_POOL_SIZE) return BFS_ERR_CORRUPT;

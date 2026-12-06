@@ -231,7 +231,9 @@ static void test_first_fit_run_carve_emits_one_root_leaf_write(void)
 }
 
 /* File data starts at the lowest free block, continues behind its goal and
- * never takes the tail of the highest extent, where metadata comes from. */
+ * never takes the tail of the highest extent, where metadata comes from. A
+ * single block at a goal takes a data run; a request continuing it is served
+ * from the run. */
 static void test_data_alloc_ascends_from_goal(void)
 {
     allocator_fixture_t fixture;
@@ -250,14 +252,17 @@ static void test_data_alloc_ascends_from_goal(void)
     TEST_ASSERT_EQ(second, first + 1);
     bfs_blk_t run = bfs_freespace_alloc_data(&fixture.space, RUN_COUNT, second + 1);
     TEST_ASSERT_EQ(run, second + 1);
-    /* Each takes the head of the extent by moving its key: one leaf write. */
-    TEST_ASSERT_EQ(fixture.device.writes, 3);
-    TEST_ASSERT_EQ(fixture.space.total_free, total - 2 - RUN_COUNT);
-    TEST_ASSERT_EQ(fixture.space.data_roving, run + RUN_COUNT);
+    /* Each tree step takes the head of the extent by moving its key: one
+     * leaf write. The run serves the third request without one. */
+    TEST_ASSERT_EQ(fixture.device.writes, 2);
+    TEST_ASSERT_EQ(fixture.space.total_free, total - 1 - BFS_DATA_RUN_BLOCKS);
+    TEST_ASSERT_EQ(fixture.space.data_run_blocks,
+                   BFS_DATA_RUN_BLOCKS - 1 - RUN_COUNT);
+    TEST_ASSERT_EQ(fixture.space.data_roving, second + BFS_DATA_RUN_BLOCKS);
     TEST_ASSERT(read_free_extents(&fixture, &after));
     TEST_ASSERT_EQ(after.count, 2);
-    TEST_ASSERT_EQ(after.items[0].start, low + 2 + RUN_COUNT);
-    TEST_ASSERT_EQ(after.items[0].length, low_len - 2 - RUN_COUNT);
+    TEST_ASSERT_EQ(after.items[0].start, low + 1 + BFS_DATA_RUN_BLOCKS);
+    TEST_ASSERT_EQ(after.items[0].length, low_len - 1 - BFS_DATA_RUN_BLOCKS);
     TEST_ASSERT_EQ(after.items[1].start, before.items[1].start);
     TEST_ASSERT_EQ(after.items[1].length, before.items[1].length);
     fixture_destroy(&fixture);

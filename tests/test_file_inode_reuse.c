@@ -256,11 +256,12 @@ static void count_write_lookups(bool change_behind_handle,
     uint32_t ino = 0;
     TEST_ASSERT_EQ(bfs_fs_create_file(&fixture.fs, BFS_ROOT_INO,
                                       "probe", 5, &ino), BFS_OK);
+    /* The commit publishes the pending inode, so the handle opens after it. */
+    TEST_ASSERT_EQ(bfs_fs_sync(&fixture.fs), BFS_OK);
     bfs_file_t file;
     TEST_ASSERT_EQ(bfs_file_open(&file, &fixture.fs, ino), BFS_OK);
     bfs_inode_t inode;
     TEST_ASSERT_EQ(bfs_inode_read(&fixture.fs.inode_tree, ino, &inode), BFS_OK);
-    TEST_ASSERT_EQ(bfs_fs_sync(&fixture.fs), BFS_OK);
 
     bfs_btree_t *tree = &fixture.fs.inode_tree;
     const bfs_btree_ops_t *saved_ops = tree->ops;
