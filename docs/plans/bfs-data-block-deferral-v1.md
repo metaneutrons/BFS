@@ -37,10 +37,12 @@ block when all of these hold:
   recorded block and the live transaction id equals the recorded one,
 - the write ends inside the block.
 
-A write that ends at the block end writes through, as today, and supersedes
-the dirty image. A sequential append therefore writes each block once, at
-its last write. Overwrites of committed blocks, copy-on-write blocks, files
-with data checksums and full-block writes do not change.
+The write copies its bytes straight into the held image; a new block starts
+as a zeroed image in the cache. Neither costs a read or a whole-block copy.
+A write that completes a held block writes the image back at once. A
+sequential append therefore writes each block once, at its last write.
+Overwrites of committed blocks, copy-on-write blocks, files with data
+checksums and full-block writes do not change.
 
 The record checks itself: if the lookup returns the recorded block in the
 recorded transaction, the block is mapped in the live state and was free in

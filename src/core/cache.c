@@ -262,7 +262,8 @@ static bfs_err_t cache_hold_node(bfs_cache_t *c, bfs_blk_t blk, const void *buf,
                                  void **adopt, bfs_node_finalize_fn finalize,
                                  const void *layout)
 {
-    if (!buf == !adopt) return BFS_ERR_INVAL;
+    /* Neither buffer zero-fills a data image. */
+    if ((buf && adopt) || (!buf && !adopt && finalize)) return BFS_ERR_INVAL;
     if (c->dirty_limit == 0) return BFS_ERR_UNSUPPORTED;
     cache_note_mutation(c);
     bfs_cache_slot_t *slot = cache_find(c, blk);
@@ -296,6 +297,8 @@ static bfs_err_t cache_hold_node(bfs_cache_t *c, bfs_blk_t blk, const void *buf,
     } else if (buf) {
         /* Every slot buffer was allocated with this cache's block_size. */
         memcpy(slot->data, buf, c->bio.block_size); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    } else {
+        memset(slot->data, 0, c->bio.block_size);
     }
     slot->age = ++c->clock;
     if (!slot->dirty) {
@@ -331,6 +334,16 @@ static bfs_err_t cache_write_back_block(bfs_bio_t *bio, bfs_blk_t blk)
     bfs_cache_t *c = (bfs_cache_t *)bio;
     bfs_cache_slot_t *slot = cache_find(c, blk);
     return slot && slot->dirty ? cache_write_back(c, slot) : BFS_OK;
+}
+
+static void *cache_modify_dirty_data(bfs_bio_t *bio, bfs_blk_t blk)
+{
+    bfs_cache_t *c = (bfs_cache_t *)bio;
+    bfs_cache_slot_t *slot = cache_find(c, blk);
+    if (!slot || !slot->dirty || slot->finalize) return NULL;
+    cache_note_mutation(c);
+    slot->age = ++c->clock;
+    return slot->data;
 }
 
 static void cache_discard_deferred_range(bfs_bio_t *bio, bfs_blk_t blk,
@@ -526,6 +539,7 @@ static const bfs_bio_ops_t cache_ops = {
     .discard_deferred = cache_discard_deferred,
     .defer_data_block = cache_defer_data,
     .write_back_block = cache_write_back_block,
+    .modify_dirty_data = cache_modify_dirty_data,
     .discard_deferred_range = cache_discard_deferred_range,
     .read_blocks = cache_read_blocks,
     .write_blocks = cache_write_blocks,

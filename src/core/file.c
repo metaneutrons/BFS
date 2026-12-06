@@ -548,11 +548,10 @@ static bfs_err_t file_write_new_run(bfs_file_t *f, const uint8_t *input,
  * block, so the transaction decides whether the bytes survive either way
  * (docs/plans/bfs-data-block-deferral-v1.md). The extent lookup returned
  * blk, so a matching record is still mapped in the live state. */
-static bool file_may_defer(const bfs_file_t *f, bfs_blk_t blk, bool new_mapping,
-                           bool cow_block, uint32_t end_in_block)
+static bool file_may_hold(const bfs_file_t *f, bfs_blk_t blk, bool new_mapping,
+                          bool cow_block)
 {
-    if (end_in_block >= f->fs->bio->block_size || cow_block ||
-        f->extents.data_checksums || !bfs_bio_can_defer_data(f->fs->bio))
+    if (cow_block || f->extents.data_checksums || !bfs_bio_can_defer_data(f->fs->bio))
         return false;
     return new_mapping ||
            (blk == f->deferred_blk && f->deferred_txn == f->fs->live_txn_id);
@@ -594,6 +593,51 @@ static bfs_err_t file_store_block(bfs_file_t *f, bfs_blk_t blk, const uint8_t *b
         f->deferred_txn = f->fs->live_txn_id;
     }
     return err;
+}
+
+/* Copy a chunk straight into the held image of blk, so a held block costs no
+ * read and no whole-block copy. A new block gets a zeroed image first and
+ * becomes the handle's record. *held stays false when no image can be used;
+ * the caller then takes the ordinary path. */
+static bfs_err_t file_write_held(bfs_file_t *f, bfs_blk_t blk, bool new_mapping,
+                                 const uint8_t *in, uint32_t offset, uint32_t chunk,
+                                 bool *held)
+{
+    *held = false;
+    if (new_mapping) {
+        bfs_err_t err = f->deferred_blk != blk ? file_release_deferred_unlocked(f)
+                                               : BFS_OK;
+        if (err == BFS_OK) err = file_data_bio_defer(f->fs->bio, blk, NULL);
+        if (err == BFS_ERR_UNSUPPORTED) return BFS_OK;
+        if (err != BFS_OK) return err;
+        f->deferred_blk = blk;
+        f->deferred_txn = f->fs->live_txn_id;
+    }
+    uint8_t *image = bfs_bio_modify_dirty_data(f->fs->bio, blk);
+    if (!image) return new_mapping ? BFS_ERR_CORRUPT : BFS_OK;
+    memcpy(image + offset, in, chunk); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    *held = true;
+    return BFS_OK;
+}
+
+/* Undo a new block whose data or mapping failed; returns err. */
+static bfs_err_t file_drop_new_block(bfs_file_t *f, bfs_blk_t blk, bfs_err_t err)
+{
+    if (f->deferred_blk == blk) f->deferred_blk = BFS_BLK_NULL;
+    if (f->extents.tree.free_sink_err != BFS_OK) return err;
+    bfs_err_t cleanup_err = bfs_freespace_free(&f->fs->freespace, blk, 1);
+    if (cleanup_err != BFS_OK) f->fs->recovery_error = cleanup_err;
+    return err;
+}
+
+static void file_advance(bfs_file_t *f, const uint8_t **in, uint32_t *len,
+                         uint32_t *total, uint32_t chunk)
+{
+    *in += chunk;
+    f->offset += chunk;
+    *total += chunk;
+    *len -= chunk;
+    if (f->offset > f->size) f->size = f->offset;
 }
 
 static int32_t file_write_with_metadata_unlocked(
@@ -674,6 +718,19 @@ static int32_t file_write_with_metadata_unlocked(
                 return file_finish_write(metadata, f, total,
                                          file_alloc_error(&f->fs->freespace));
             new_mapping = true;
+            if (blk_off + chunk < bs && file_may_hold(f, disk_blk, true, false)) {
+                bool held;
+                err = file_write_held(f, disk_blk, true, in, blk_off, chunk, &held);
+                if (err == BFS_OK && held)
+                    err = bfs_extent_map_block(&f->extents, file_blk, disk_blk, 0);
+                if (err != BFS_OK)
+                    return file_finish_write(metadata, f, total,
+                                             file_drop_new_block(f, disk_blk, err));
+                if (held) {
+                    file_advance(f, &in, &len, &total, chunk);
+                    continue;
+                }
+            }
             memset(blk_buf, 0, bs);
         } else if (err != BFS_OK) {
             return file_finish_write(metadata, f, total, err);
@@ -686,6 +743,18 @@ static int32_t file_write_with_metadata_unlocked(
                 shared_block = refcount > 1;
             }
             cow_block = shared_block || f->extents.data_checksums;
+            if (file_may_hold(f, disk_blk, false, cow_block)) {
+                /* A write that completes the block writes it back now. */
+                bool held;
+                err = file_write_held(f, disk_blk, false, in, blk_off, chunk, &held);
+                if (err == BFS_OK && held && blk_off + chunk == bs)
+                    err = file_data_bio_write_back(f->fs->bio, disk_blk);
+                if (err != BFS_OK) return file_finish_write(metadata, f, total, err);
+                if (held) {
+                    file_advance(f, &in, &len, &total, chunk);
+                    continue;
+                }
+            }
             if (blk_off != 0 || chunk < bs) {
                 /* Verify retained data before calculating a replacement CRC. */
                 err = file_read_checked_block(f, file_blk, disk_blk, blk_buf);
@@ -696,21 +765,16 @@ static int32_t file_write_with_metadata_unlocked(
         memcpy(blk_buf + blk_off, in, chunk);
 
         uint32_t crc = f->extents.data_checksums ? bfs_crc32(0, blk_buf, bs) : 0;
-        bool defer = file_may_defer(f, disk_blk, new_mapping, cow_block,
-                                    blk_off + chunk);
+        bool defer = blk_off + chunk < bs &&
+                     file_may_hold(f, disk_blk, new_mapping, cow_block);
 
         if (new_mapping) {
             err = file_store_block(f, disk_blk, blk_buf, defer, true);
             if (err == BFS_OK)
                 err = bfs_extent_map_block(&f->extents, file_blk, disk_blk, crc);
-            if (err != BFS_OK) {
-                if (f->deferred_blk == disk_blk) f->deferred_blk = BFS_BLK_NULL;
-                if (f->extents.tree.free_sink_err != BFS_OK)
-                    return file_finish_write(metadata, f, total, err);
-                bfs_err_t cleanup_err = bfs_freespace_free(&f->fs->freespace, disk_blk, 1);
-                if (cleanup_err != BFS_OK) f->fs->recovery_error = cleanup_err;
-                return file_finish_write(metadata, f, total, err);
-            }
+            if (err != BFS_OK)
+                return file_finish_write(metadata, f, total,
+                                         file_drop_new_block(f, disk_blk, err));
         } else if (cow_block) {
             if (data_alloc_available(f->fs) <= f->fs->freespace.global_reserve) {
                 bfs_err_t serr = file_flush_and_sync(f, metadata);
@@ -757,12 +821,7 @@ static int32_t file_write_with_metadata_unlocked(
                 return file_finish_write(metadata, f, total, err);
         }
 
-        in += chunk;
-        f->offset += chunk;
-        total += chunk;
-        len -= chunk;
-
-        if (f->offset > f->size) f->size = f->offset;
+        file_advance(f, &in, &len, &total, chunk);
     }
 
     return file_finish_write(metadata, f, total, BFS_OK);
