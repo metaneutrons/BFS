@@ -758,6 +758,29 @@ bfs_err_t bfs_dir_remove(bfs_dir_tree_t *dt, uint32_t parent_id,
     return delete_records(dt, &records);
 }
 
+bfs_err_t bfs_dir_remove_at(bfs_dir_tree_t *dt, uint32_t parent_id,
+                            const char *name, uint8_t name_len,
+                            const bfs_dir_pos_t *pos)
+{
+    if (!dt || !name || name_len == 0 || !pos) return BFS_ERR_INVAL;
+    dir_records_t records;
+    memset(&records, 0, sizeof(records));
+    records.owner = parent_id;
+    records.kind = BFS_DIR_KIND_ENTRY;
+    records.hash = pos->hash;
+    records.ordinal = pos->ordinal;
+    char stored[BFS_NAME_MAX];
+    uint8_t stored_len;
+    bfs_err_t err = load_entry(dt, &records);
+    if (err == BFS_OK) err = records_name(&records, stored, &stored_len);
+    /* A position that no longer holds this name falls back to a search. */
+    if (err == BFS_ERR_NOTFOUND ||
+        (err == BFS_OK && !names_equal_folded(stored, stored_len, name, name_len)))
+        return bfs_dir_remove(dt, parent_id, name, name_len);
+    if (err != BFS_OK) return err;
+    return delete_records(dt, &records);
+}
+
 /* ── Scan entry points ─────────────────────────────────────── */
 
 /* Scan parent_id's entries after the position after, or after every entry
