@@ -8,7 +8,7 @@
 
 struct IORequest *CreateIORequest(struct MsgPort *port, ULONG size);
 void DeleteIORequest(struct IORequest *request);
-LONG OpenDevice(const char *name, ULONG unit, struct IORequest *request,
+LONG OpenDevice(CONST_STRPTR name, ULONG unit, struct IORequest *request,
                 ULONG flags);
 void CloseDevice(struct IORequest *request);
 

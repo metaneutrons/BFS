@@ -139,7 +139,7 @@ void bfs_perf_probe_init(struct MsgPort *port)
     if (!port) return;
     probe_timer = (struct timerequest *)CreateIORequest(port, sizeof(*probe_timer));
     if (!probe_timer) return;
-    if (OpenDevice(TIMERNAME, UNIT_ECLOCK,
+    if (OpenDevice((CONST_STRPTR)TIMERNAME, UNIT_ECLOCK,
                    (struct IORequest *)probe_timer, 0) != 0) return;
     timer_open = TRUE;
     TimerBase = (struct Device *)probe_timer->tr_node.io_Device;

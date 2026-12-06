@@ -1,0 +1,9 @@
+slot	part	round	order	mode	run_name
+1	split	1	bfs-first	split-write-compare	attr2-split-1-bfs-first
+2	split	2	pfs3-first	split-write-compare	attr2-split-2-pfs3-first
+3	split	3	bfs-first	split-write-compare	attr2-split-3-bfs-first
+4	split	4	pfs3-first	split-write-compare	attr2-split-4-pfs3-first
+5	splitd	1	bfs-first	split-write-durable-compare	attr2-splitd-1-bfs-first
+6	splitd	2	pfs3-first	split-write-durable-compare	attr2-splitd-2-pfs3-first
+7	splitd	3	bfs-first	split-write-durable-compare	attr2-splitd-3-bfs-first
+8	splitd	4	pfs3-first	split-write-durable-compare	attr2-splitd-4-pfs3-first

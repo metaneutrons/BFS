@@ -1,0 +1,16 @@
+sequence	part	round	order	mode	run_name
+1	rel	1	bfs-first	compare	attr-rel-1-bfs-first
+2	rel	2	pfs3-first	compare	attr-rel-2-pfs3-first
+3	rel	3	bfs-first	compare	attr-rel-3-bfs-first
+4	rel	4	pfs3-first	compare	attr-rel-4-pfs3-first
+5	rel	5	bfs-first	compare	attr-rel-5-bfs-first
+6	rel	6	pfs3-first	compare	attr-rel-6-pfs3-first
+7	rel	7	bfs-first	compare	attr-rel-7-bfs-first
+8	rel	8	pfs3-first	compare	attr-rel-8-pfs3-first
+9	deep	1	bfs-first	deep-compare	attr-deep-1-bfs-first
+10	deep	2	pfs3-first	deep-compare	attr-deep-2-pfs3-first
+11	deep	3	bfs-first	deep-compare	attr-deep-3-bfs-first
+12	deep	4	pfs3-first	deep-compare	attr-deep-4-pfs3-first
+13	split	1	bfs-first	split-write-compare	attr-split-1-bfs-first
+14	split	2	pfs3-first	split-write-compare	attr-split-2-pfs3-first
+15	split	3	bfs-first	split-write-compare	attr-split-3-bfs-first
