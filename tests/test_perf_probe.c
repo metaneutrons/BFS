@@ -455,8 +455,10 @@ static void test_write_sidecar_real_growth_counts_and_data(void)
         TEST_ASSERT_EQ(bfs_file_write(&file, data, sizeof(data)), (int32_t)sizeof(data));
     /* The host calls the shared core directly: no Amiga protection packet.
      * Inode write-back writes the tree on the first publication of the
-     * transaction only; the commit writes the pending copy. */
-    TEST_ASSERT_EQ(bfs_write_probe_counters.inode_read_calls, 256u);
+     * transaction only; the commit writes the pending copy. The first write
+     * uses the view the open stored; each later one follows a publication
+     * and reads the inode again. */
+    TEST_ASSERT_EQ(bfs_write_probe_counters.inode_read_calls, 255u);
     TEST_ASSERT_EQ(bfs_write_probe_counters.inode_write_calls, 1u);
     TEST_ASSERT_EQ(bfs_write_probe_counters.extent_map_calls, 256u);
     TEST_ASSERT_EQ(bfs_write_probe_counters.freespace_goal_calls, 256u);
