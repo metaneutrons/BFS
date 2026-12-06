@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-/* Contract of bfs_file_write_checked: the protection check uses the inode that
- * the same locked operation refreshes and writes, it is repeated on every call,
- * and a denied write changes nothing. */
+/* Contract of bfs_file_write_checked and bfs_file_read_checked: the protection
+ * check uses the inode that the same locked operation refreshes and uses, it
+ * is repeated on every call, and a denied write or read changes nothing. */
 
 #include "test_harness.h"
 #include "bfs_file.h"
@@ -433,6 +433,171 @@ static void test_read_only_mount_takes_precedence(void)
     fixture_close(&fixture);
 }
 
+#define GUARD_NO_READ 0x08u
+
+static void test_read_check_follows_protection_changes(void)
+{
+    guard_fixture_t fixture;
+    TEST_ASSERT(fixture_open(&fixture));
+    uint32_t ino = 0;
+    bfs_file_t file;
+    TEST_ASSERT(create_committed_file(&fixture, "readguard", &ino, &file));
+    bfs_file_t reader;
+    TEST_ASSERT_EQ(bfs_file_open(&reader, &fixture.fs, ino), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_protection(&reader), 0u);
+
+    /* Protection set after the open is honored, the offset does not move ... */
+    char byte = 0;
+    TEST_ASSERT_EQ(set_protection(&fixture, ino, false, GUARD_NO_READ), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_read_checked(&reader, &byte, 1, GUARD_NO_READ),
+                   BFS_ERR_PROTECTED);
+    TEST_ASSERT_EQ(reader.offset, 0);
+    TEST_ASSERT_EQ(bfs_file_protection(&reader), GUARD_NO_READ);
+    /* ... other bits do not deny ... */
+    TEST_ASSERT_EQ(bfs_file_read_checked(&reader, &byte, 1, GUARD_NO_WRITE), 1);
+    TEST_ASSERT_EQ(byte, 'b');
+    /* ... and the removal is seen: the denial is not remembered. */
+    TEST_ASSERT_EQ(set_protection(&fixture, ino, false, 0), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_read_checked(&reader, &byte, 1, GUARD_NO_READ), 1);
+    TEST_ASSERT_EQ(byte, 'a');
+    /* A zero mask is a plain read. */
+    TEST_ASSERT_EQ(set_protection(&fixture, ino, false, GUARD_NO_READ), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_read_checked(&reader, &byte, 1, 0), 1);
+    TEST_ASSERT_EQ(byte, 's');
+    fixture_close(&fixture);
+}
+
+static void test_read_check_follows_inode_published_by_another_handle(void)
+{
+    guard_fixture_t fixture;
+    TEST_ASSERT(fixture_open(&fixture));
+    uint32_t ino = 0;
+    bfs_file_t writer;
+    TEST_ASSERT(create_committed_file(&fixture, "readshared", &ino, &writer));
+    bfs_file_t reader;
+    TEST_ASSERT_EQ(bfs_file_open(&reader, &fixture.fs, ino), BFS_OK);
+
+    /* The writer grows the file without a commit: the new size and extents
+     * exist only in the pending copy, which the reader's view predates. */
+    TEST_ASSERT_EQ(bfs_file_write(&writer, "more", 4), 4);
+    char content[8] = {0};
+    TEST_ASSERT_EQ(bfs_file_read_checked(&reader, content, sizeof(content),
+                                         GUARD_NO_READ), 8);
+    TEST_ASSERT_MEM_EQ(content, "basemore", 8);
+
+    /* A protection change in the pending copy is seen as well. */
+    TEST_ASSERT_EQ(set_protection(&fixture, ino, false, GUARD_NO_READ), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_seek(&reader, 0, BFS_SEEK_SET), 0);
+    TEST_ASSERT_EQ(bfs_file_read_checked(&reader, content, 1, GUARD_NO_READ),
+                   BFS_ERR_PROTECTED);
+    TEST_ASSERT_EQ(reader.offset, 0);
+    fixture_close(&fixture);
+}
+
+static void test_read_check_on_open_unlinked_inode(void)
+{
+    guard_fixture_t fixture;
+    TEST_ASSERT(fixture_open(&fixture));
+    uint32_t ino = 0;
+    bfs_file_t file;
+    TEST_ASSERT(create_committed_file(&fixture, "readorphan", &ino, &file));
+    uint32_t orphan_ino = 0;
+    TEST_ASSERT_EQ(bfs_fs_unlink_open_file(&fixture.fs, BFS_ROOT_INO, "readorphan",
+                                           10, &orphan_ino), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_mark_unlinked(&file), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_seek(&file, 0, BFS_SEEK_SET), 0);
+    char content[4] = {0};
+    TEST_ASSERT_EQ(bfs_file_read_checked(&file, content, 4, GUARD_NO_READ), 4);
+    TEST_ASSERT_MEM_EQ(content, "base", 4);
+
+    TEST_ASSERT_EQ(set_protection(&fixture, ino, true, GUARD_NO_READ), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_seek(&file, 0, BFS_SEEK_SET), 0);
+    TEST_ASSERT_EQ(bfs_file_read_checked(&file, content, 4, GUARD_NO_READ),
+                   BFS_ERR_PROTECTED);
+    TEST_ASSERT_EQ(set_protection(&fixture, ino, true, 0), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_read_checked(&file, content, 4, GUARD_NO_READ), 4);
+    fixture_close(&fixture);
+}
+
+/* A checked two-byte read with inode-tree key comparisons counted from a cold
+ * leaf hint. */
+static int32_t counted_read(bfs_btree_t *tree, bfs_file_t *reader,
+                            uint32_t *comparisons)
+{
+    char head[2] = {0};
+    tree->hint_leaf = BFS_BLK_NULL;
+    tree->hint_generation = 0;
+    guard_compare_calls = 0;
+    int32_t result = bfs_file_read_checked(reader, head, sizeof(head),
+                                           GUARD_NO_READ);
+    *comparisons = guard_compare_calls;
+    return result;
+}
+
+static void test_read_with_current_view_looks_up_nothing(void)
+{
+    guard_fixture_t fixture;
+    TEST_ASSERT(fixture_open(&fixture));
+    uint32_t ino = 0;
+    bfs_file_t file;
+    TEST_ASSERT(create_committed_file(&fixture, "readprobe", &ino, &file));
+    bfs_file_t reader;
+    TEST_ASSERT_EQ(bfs_file_open(&reader, &fixture.fs, ino), BFS_OK);
+
+    bfs_btree_t *tree = &fixture.fs.inode_tree;
+    const bfs_btree_ops_t *saved_ops = tree->ops;
+    bfs_btree_ops_t counting_ops = *saved_ops;
+    counting_ops.key_compare = compare_inode_key_counted;
+    tree->ops = &counting_ops;
+
+    /* Open, check and read of an unchanged inode: the open's lookup is the
+     * only one. */
+    uint32_t first_comparisons = 0, second_comparisons = 0, third_comparisons = 0;
+    int32_t first = counted_read(tree, &reader, &first_comparisons);
+    int32_t second = counted_read(tree, &reader, &second_comparisons);
+
+    /* A change behind the handle costs exactly one lookup again. */
+    int64_t rewound = bfs_file_seek(&reader, 0, BFS_SEEK_SET);
+    tree->ops = saved_ops;
+    bfs_err_t protect_err = set_protection(&fixture, ino, false, GUARD_ARCHIVE);
+    tree->ops = &counting_ops;
+    bfs_inode_t inode;
+    tree->hint_leaf = BFS_BLK_NULL;
+    tree->hint_generation = 0;
+    guard_compare_calls = 0;
+    bfs_err_t lookup_err = bfs_inode_read(tree, ino, &inode);
+    uint32_t lookup = guard_compare_calls;
+    int32_t third = counted_read(tree, &reader, &third_comparisons);
+    tree->ops = saved_ops;
+
+    fixture_close(&fixture);
+    TEST_ASSERT_EQ(first, 2);
+    TEST_ASSERT_EQ(second, 2);
+    TEST_ASSERT_EQ(third, 2);
+    TEST_ASSERT_EQ(rewound, 0);
+    TEST_ASSERT_EQ(protect_err, BFS_OK);
+    TEST_ASSERT_EQ(lookup_err, BFS_OK);
+    TEST_ASSERT(lookup > 0);
+    TEST_ASSERT_EQ(first_comparisons, 0u);
+    TEST_ASSERT_EQ(second_comparisons, 0u);
+    TEST_ASSERT_EQ(third_comparisons, lookup);
+}
+
+static void test_read_check_rejects_invalid_arguments(void)
+{
+    guard_fixture_t fixture;
+    TEST_ASSERT(fixture_open(&fixture));
+    uint32_t ino = 0;
+    bfs_file_t file;
+    TEST_ASSERT(create_committed_file(&fixture, "readargs", &ino, &file));
+    TEST_ASSERT_EQ(bfs_file_read_checked(NULL, NULL, 0, GUARD_NO_READ),
+                   BFS_ERR_INVAL);
+    TEST_ASSERT_EQ(bfs_file_read_checked(&file, NULL, 1, GUARD_NO_READ),
+                   BFS_ERR_INVAL);
+    TEST_ASSERT_EQ(bfs_file_protection(NULL), 0u);
+    fixture_close(&fixture);
+}
+
 TEST_SUITE_BEGIN("File Write Guard")
     TEST_RUN(test_denied_write_changes_nothing);
     TEST_RUN(test_denied_zero_length_write);
@@ -443,4 +608,9 @@ TEST_SUITE_BEGIN("File Write Guard")
     TEST_RUN(test_checked_write_looks_up_the_inode_once);
     TEST_RUN(test_invalid_length_takes_precedence);
     TEST_RUN(test_read_only_mount_takes_precedence);
+    TEST_RUN(test_read_check_follows_protection_changes);
+    TEST_RUN(test_read_check_follows_inode_published_by_another_handle);
+    TEST_RUN(test_read_check_on_open_unlinked_inode);
+    TEST_RUN(test_read_with_current_view_looks_up_nothing);
+    TEST_RUN(test_read_check_rejects_invalid_arguments);
 TEST_SUITE_END()
