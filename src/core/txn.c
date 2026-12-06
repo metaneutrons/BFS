@@ -293,19 +293,33 @@ static bfs_err_t settle_shared_retirements(bfs_fs_t *fs)
     return err;
 }
 
+/* Hand the data runs to the reserve, settle shared retirements and try the
+ * sealed commit. Blocks held for appends are free on disk: the reserve returns
+ * them. A failure here leaves the allocator as it was. */
+static bfs_err_t txn_seal_pools(bfs_fs_t *fs, bfs_data_run_undo_t *runs_undo,
+                                bool *sealed)
+{
+    bfs_err_t err = bfs_freespace_retire_data_runs(&fs->freespace, runs_undo);
+    if (err != BFS_OK) return err;
+    if (fs->has_snapshots && fs->refcount.tree.root != BFS_BLK_NULL)
+        err = settle_shared_retirements(fs);
+    if (err == BFS_OK) err = bfs_freespace_seal_commit(fs, sealed);
+    if (err != BFS_OK) bfs_freespace_restore_data_runs(&fs->freespace, runs_undo);
+    return err;
+}
+
 static bfs_err_t txn_commit_working(bfs_fs_t *fs)
 {
     bool sealed = false;
-    bfs_err_t err = BFS_OK;
-    if (fs->has_snapshots && fs->refcount.tree.root != BFS_BLK_NULL) {
-        err = settle_shared_retirements(fs);
-        if (err != BFS_OK) return err;
-    }
-    err = bfs_freespace_seal_commit(fs, &sealed);
+    bfs_data_run_undo_t runs_undo;
+    bfs_err_t err = txn_seal_pools(fs, &runs_undo, &sealed);
     if (err != BFS_OK) return err;
     if (!sealed) {
         err = bfs_freespace_return_reserve(&fs->freespace);
-        if (err != BFS_OK) return err;
+        if (err != BFS_OK) {
+            bfs_freespace_restore_data_runs(&fs->freespace, &runs_undo);
+            return err;
+        }
         /* Deferred nodes of the transaction must precede its superblock. */
         err = bfs_bio_flush_deferred(fs->bio);
         if (err != BFS_OK) return err;

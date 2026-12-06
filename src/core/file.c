@@ -417,7 +417,8 @@ int32_t bfs_file_read_unlocked(bfs_file_t *f, void *buf, uint32_t len)
 
 static uint64_t data_alloc_available(const bfs_fs_t *fs)
 {
-    return (uint64_t)fs->freespace.total_free + fs->freespace.reserve_count;
+    return (uint64_t)bfs_freespace_free_blocks(&fs->freespace) +
+           fs->freespace.reserve_count;
 }
 
 static bfs_err_t file_alloc_error(const bfs_freespace_t *fs)
