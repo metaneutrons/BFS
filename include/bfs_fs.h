@@ -185,6 +185,13 @@ bfs_err_t bfs_fs_mkdir(bfs_fs_t *fs, uint32_t parent_ino,
 bfs_err_t bfs_fs_delete_file(bfs_fs_t *fs, uint32_t parent_ino,
                                const char *name, uint8_t name_len);
 
+/* As bfs_fs_delete_file, but fails with BFS_ERR_PROTECTED before any change
+ * if the inode's protection word has any bit of protection_deny set. This
+ * spares the caller its own inode read for the check. */
+bfs_err_t bfs_fs_delete_file_checked(bfs_fs_t *fs, uint32_t parent_ino,
+                                     const char *name, uint8_t name_len,
+                                     uint32_t protection_deny);
+
 /* Remove a file name while retaining its final-link inode for open POSIX
  * handles. `orphan_ino_out` is nonzero only when the final link became an
  * orphan; otherwise a remaining hard link keeps the inode reachable. */
@@ -198,6 +205,12 @@ bfs_err_t bfs_fs_reap_unlinked_file(bfs_fs_t *fs, uint32_t ino);
 /* Remove an empty directory. */
 bfs_err_t bfs_fs_rmdir(bfs_fs_t *fs, uint32_t parent_ino,
                          const char *name, uint8_t name_len);
+
+/* As bfs_fs_rmdir with the protection check of bfs_fs_delete_file_checked;
+ * the check comes before the emptiness check. */
+bfs_err_t bfs_fs_rmdir_checked(bfs_fs_t *fs, uint32_t parent_ino,
+                               const char *name, uint8_t name_len,
+                               uint32_t protection_deny);
 
 /* Rename/move a directory entry. */
 bfs_err_t bfs_fs_rename(bfs_fs_t *fs,
