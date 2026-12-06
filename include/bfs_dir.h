@@ -97,6 +97,13 @@ bfs_err_t bfs_dir_rekey_case(bfs_dir_tree_t *dt, uint32_t parent_id,
 bfs_err_t bfs_dir_remove(bfs_dir_tree_t *dt, uint32_t parent_id,
                            const char *name, uint8_t name_len);
 
+/* As bfs_dir_remove for an entry a lookup found at pos, without searching
+ * for it again. If pos no longer holds the name, it searches as
+ * bfs_dir_remove does. */
+bfs_err_t bfs_dir_remove_at(bfs_dir_tree_t *dt, uint32_t parent_id,
+                            const char *name, uint8_t name_len,
+                            const bfs_dir_pos_t *pos);
+
 /* Scan all entries in a directory (for ExAll/ExNext). Parent links and
  * comments are not entries and are not reported. */
 bfs_err_t bfs_dir_scan(bfs_dir_tree_t *dt, uint32_t parent_id,
