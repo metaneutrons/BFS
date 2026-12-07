@@ -5,7 +5,8 @@
 #
 # Each run boots one A1200/68040 system with one RDB HDF per filesystem
 # (equal 255.5 MiB partitions, DH1 to DH5) and runs the unchanged checked
-# compare workload (tools/fs-compare-bench.c, normal mode) on every volume.
+# compare workload (tools/fs-compare-bench.c, normal or durable mode) on
+# every volume.
 # Run i starts with filesystem (i - 1) mod N and continues in list order, so
 # every filesystem takes every position equally often when COUNT is a
 # multiple of N. BFS is formatted on the host; the others are formatted
@@ -27,6 +28,8 @@
 #   BFS_FFS_DOSTYPE         FFS DosType (0x444F5303, FFS International)
 #   BFS_BENCH_BUFFERS       BFS de_NumBuffers (30)
 #   BFS_MATRIX_TIMEOUT      seconds per run before FS-UAE is stopped (600)
+#   BFS_MATRIX_MODE         normal, or durable: every timed write phase includes
+#                           the commit of its writes (normal)
 # FFS comes from the Kickstart ROM. Fetch SFS and fat95 with
 # tools/fetch-bench-filesystems.sh.
 set -euo pipefail
@@ -62,6 +65,11 @@ ffs_dostype=${BFS_FFS_DOSTYPE:-0x444F5303}
 formatter=${BFS_BENCH_FORMATTER_FILE:-$project_dir/build/host/bfs}
 guest=${BFS_BENCH_GUEST_FILE:-$project_dir/build/amiga/fs-compare-bench}
 timeout=${BFS_MATRIX_TIMEOUT:-600}
+case "${BFS_MATRIX_MODE:-normal}" in
+    normal) bench_args= ;;
+    durable) bench_args=" durable" ;;
+    *) printf 'ERROR: BFS_MATRIX_MODE must be normal or durable\n' >&2; exit 2 ;;
+esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { printf 'ERROR: BFS_MATRIX_TIMEOUT must be positive\n' >&2; exit 2; }
 read -r -a filesystems <<<"${BFS_MATRIX_FILESYSTEMS:-bfs pfs3 sfs ffs fat}"
 buffers=$(bfs_bench_resolve_buffers) || {
@@ -162,7 +170,7 @@ build_run() {
             fs=${filesystems[$index]}
             drive=DH$((index + 1))
             printf 'Echo "--- %s (%s:) ---"\n' "$fs" "$drive"
-            printf 'C:fs-compare-bench %s: >SYS:Results/%s.tsv\n' "$drive" "$fs"
+            printf 'C:fs-compare-bench %s:%s >SYS:Results/%s.tsv\n' "$drive" "$bench_args" "$fs"
         done
         printf 'Echo "FS-MATRIX-COMPLETE" >SYS:Results/complete.txt\n'
     } >"$wb/S/Startup-Sequence"

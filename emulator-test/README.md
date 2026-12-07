@@ -293,6 +293,16 @@ handlers with `SYS:System/Format`. The guest copies its outputs to
 as the vanilla nightlies are, the runner rebuilds only the BIOS El Torito boot
 image.
 
+Both runners measure without a commit by default, so a filesystem that defers
+its writes past `Close` looks faster than one that writes at once.
+`BFS_MATRIX_MODE=durable` (FS-UAE) and `--mode durable` (AROS) run the
+workload's durable mode instead, in which every timed write phase ends with an
+`ACTION_FLUSH` to its volume. On AROS, `--test BFS-TEST` also runs the given
+AROS build of `bfs-test` on `BFS0:` before the benchmarks and fails the run
+unless its log summary shows every test passed, and `--serial` boots with
+`debug=serial` and writes COM1 to `LABEL-I/serial.log`. `--no-kvm` runs QEMU
+without KVM (TCG), which shows how much of a KVM result comes from the host.
+
 Set `BFS_BENCH_MODE=durable-compare` to run the same workload with an
 `ACTION_FLUSH` to the volume at the end of the create, write and delete phases,
 inside the timed region. Each filesystem then pays for its own commit within

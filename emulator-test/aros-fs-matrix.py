@@ -2,7 +2,8 @@
 """Relative benchmark of BFS, PFS3, SFS, FFS and FAT on native AROS x86_64 in QEMU.
 
 Usage: aros-fs-matrix.py --iso AROS.iso --handler bfshandler --bench fs-compare-bench
-                         --bfs HOST-BFS LABEL COUNT
+                         --bfs HOST-BFS [--mode durable] [--test bfs-test] [--serial]
+                         LABEL COUNT
 
 Each run boots the AROS boot ISO, extended by the BFS handler, the benchmark
 program, one Mountlist per filesystem and an S:User-Startup, with one empty
@@ -15,6 +16,12 @@ copies its outputs to BFS0:fsm-results and powers off; the host reads them
 through `bfs mount` (FUSE) into build/benchmark/LABEL-I/system/Results, the
 layout of emulator-test/fs-matrix.sh, so tools/fs-matrix-summary.py
 summarizes them.
+
+--mode durable makes every timed phase include the commit of its writes
+(fs-compare-bench durable), so a filesystem that defers writes past Close no
+longer looks faster. --test runs the given bfs-test build on BFS0: before the
+benchmarks; its log lands next to the results as bfs-test.log. --serial adds
+debug=serial to the AROS command line and writes COM1 to LABEL-I/serial.log.
 """
 import argparse
 import hashlib
@@ -58,9 +65,11 @@ def mountlist(handler, dostype, unit):
             f"BufMemType = 0\nDosType = {dostype}\nActivate = 1\n")
 
 
-def user_startup(names, start):
+def user_startup(names, start, mode="normal", test=False):
     lines = ["; Relative filesystem benchmark, written by emulator-test/aros-fs-matrix.py",
              "Stack 65536", "Version >RAM:info.txt"]
+    if test:
+        lines.append("C:bfs-test BFS0: LOG=RAM:bfs-test.log >RAM:bfs-test.txt")
     for name in names:
         device, _, _, options = FILESYSTEMS[name]
         if options:
@@ -69,7 +78,8 @@ def user_startup(names, start):
     lines.append("Info >RAM:info-after-format.txt")
     for k in range(len(names)):
         name = names[(start + k) % len(names)]
-        lines.append(f"C:fs-compare-bench {FILESYSTEMS[name][0]}: >RAM:{name}.tsv")
+        suffix = " durable" if mode == "durable" else ""
+        lines.append(f"C:fs-compare-bench {FILESYSTEMS[name][0]}:{suffix} >RAM:{name}.tsv")
     # The BFS handler commits after a second without packets.
     lines += [f"MakeDir BFS0:{RESULTS_DIR}", f"List RAM: >RAM:ram-list.txt",
               f"Copy RAM:#? TO BFS0:{RESULTS_DIR} QUIET",
@@ -77,11 +87,18 @@ def user_startup(names, start):
     return "\n".join(lines) + "\n"
 
 
-def patch_grub(text):
-    """Boot the first GRUB entry without waiting for the menu."""
-    if "set timeout=5" not in text:
+def patch_grub(text, serial=False):
+    """Boot the first GRUB entry without waiting for the menu.
+
+    AROS reads the debug option only as " debug=serial" with a leading space
+    (arch/all-native/bootconsole/common.c); the default port is COM1."""
+    entry = "multiboot2 /boot/pc/bootstrap.xz ATA=32bit $bootstrap_flags"
+    if "set timeout=5" not in text or entry not in text:
         raise ValueError("unexpected grub.cfg layout in the AROS ISO")
-    return text.replace("set timeout=5", "set timeout=0", 1)
+    text = text.replace("set timeout=5", "set timeout=0", 1)
+    if serial:
+        text = text.replace(entry, entry + " debug=serial", 1)
+    return text
 
 
 def build_iso(args, run_dir, names, start):
@@ -89,11 +106,14 @@ def build_iso(args, run_dir, names, start):
     staging.mkdir()
     # The CD file system takes the protection bits from the Rock Ridge modes;
     # without the execute bits AROS refuses to run the program.
-    for source, name in ((args.handler, "bfshandler"), (args.bench, "fs-compare-bench")):
+    programs = [(args.handler, "bfshandler", "/L/"), (args.bench, "fs-compare-bench", "/C/")]
+    if args.test:
+        programs.append((args.test, "bfs-test", "/C/"))
+    maps = []
+    for source, name, directory in programs:
         shutil.copyfile(source, staging / name)
         (staging / name).chmod(0o755)
-    maps = ["-map", staging / "bfshandler", "/L/bfshandler",
-            "-map", staging / "fs-compare-bench", "/C/fs-compare-bench"]
+        maps += ["-map", staging / name, directory + name]
     for name, port in zip(names, PORTS):
         device, handler, dostype, _ = FILESYSTEMS[name]
         (staging / device).write_text(mountlist(handler, dostype, port), encoding="ascii")
@@ -103,9 +123,10 @@ def build_iso(args, run_dir, names, start):
                  "-extract", "/boot/grub/grub.cfg", grub],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     grub.chmod(0o644)
-    grub.write_text(patch_grub(grub.read_text(encoding="ascii")), encoding="ascii")
+    grub.write_text(patch_grub(grub.read_text(encoding="ascii"), args.serial), encoding="ascii")
     (staging / "return").write_text("\n", encoding="ascii")
-    (staging / "User-Startup").write_text(user_startup(names, start), encoding="ascii")
+    (staging / "User-Startup").write_text(user_startup(names, start, args.mode, bool(args.test)),
+                                          encoding="ascii")
     maps += ["-map", grub, "/boot/grub/grub.cfg", "-map", staging / "return", "/S/return",
              "-map", staging / "User-Startup", "/S/User-Startup"]
     iso = run_dir / "bench.iso"
@@ -144,7 +165,8 @@ def run_qemu(args, run_dir, iso, disks):
     for disk, port in zip(disks, PORTS):
         command += ["-drive", f"file={disk},format=raw,if=ide,index={port},media=disk"]
     command += ["-cdrom", str(iso), "-boot", "d", "-display", "none",
-                "-monitor", "none", "-serial", "none", "-no-reboot"]
+                "-monitor", "none", "-no-reboot",
+                "-serial", f"file:{run_dir / 'serial.log'}" if args.serial else "none"]
     with (run_dir / "qemu.log").open("wb") as output:
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args, python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         process = subprocess.Popen([str(value) for value in command], stdout=output,  # nosec B603
@@ -198,6 +220,9 @@ def parse_args():
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--memory", type=int, default=1024)
     parser.add_argument("--no-kvm", dest="kvm", action="store_false")
+    parser.add_argument("--mode", choices=("normal", "durable"), default="normal")
+    parser.add_argument("--test", type=Path, help="bfs-test build to run on BFS0: first")
+    parser.add_argument("--serial", action="store_true", help="log the AROS debug output")
     parser.add_argument("label")
     parser.add_argument("count", type=int)
     args = parser.parse_args()
@@ -210,14 +235,24 @@ def parse_args():
         missing.append("fusermount3")
     if missing:
         parser.error(f"required: {' '.join(missing)}")
-    for path in (args.iso, args.handler, args.bench, args.bfs):
-        if not path.is_file():
+    for path in (args.iso, args.handler, args.bench, args.bfs, args.test):
+        if path and not path.is_file():
             parser.error(f"not found: {path}")
     return args, names
 
 
 def passed(output):
     return output.is_file() and "PASS\t1\n" in output.read_text(encoding="ascii", errors="replace")
+
+
+def test_passed(log):
+    """bfs-test logs "# SUMMARY<TAB>passed<TAB>run<TAB>failed" at the end."""
+    text = log.read_text(encoding="ascii", errors="replace") if log.is_file() else ""
+    for line in text.splitlines():
+        fields = line.split("\t")
+        if fields[0] == "# SUMMARY" and len(fields) == 4:
+            return fields[3] == "0" and fields[1] == fields[2] != "0"
+    return False
 
 
 def run_once(args, names, index):
@@ -228,6 +263,8 @@ def run_once(args, names, index):
     powered_off = run_qemu(args, run_dir, iso, disks)
     results = run_dir / "system/Results"
     complete = collect(args, disks[names.index("bfs")], results)
+    if args.test and not test_passed(results / "bfs-test.log"):
+        print(f"FAIL {run_dir}: bfs-test did not pass", flush=True)
     for name in names:
         if not passed(results / f"{name}.tsv"):
             print(f"FAIL {run_dir}: {name} did not pass", flush=True)
@@ -240,8 +277,9 @@ def run_once(args, names, index):
 
 def main():
     args, names = parse_args()
-    for path in (args.iso, args.handler, args.bench):
-        print(f"{digest(path)}  {path}", flush=True)
+    for path in (args.iso, args.handler, args.bench, args.test):
+        if path:
+            print(f"{digest(path)}  {path}", flush=True)
     for index in range(1, args.count + 1):
         run_once(args, names, index)
     print(f"Series {args.label} complete.")
