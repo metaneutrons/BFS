@@ -81,7 +81,7 @@ def user_startup(names, start, mode="normal", test=False):
         suffix = " durable" if mode == "durable" else ""
         lines.append(f"C:fs-compare-bench {FILESYSTEMS[name][0]}:{suffix} >RAM:{name}.tsv")
     # The BFS handler commits after a second without packets.
-    lines += [f"MakeDir BFS0:{RESULTS_DIR}", f"List RAM: >RAM:ram-list.txt",
+    lines += [f"MakeDir BFS0:{RESULTS_DIR}", "List RAM: >RAM:ram-list.txt",
               f"Copy RAM:#? TO BFS0:{RESULTS_DIR} QUIET",
               f"Echo done >BFS0:{RESULTS_DIR}/complete.txt", "Wait 5", "C:Shutdown"]
     return "\n".join(lines) + "\n"
