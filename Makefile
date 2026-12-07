@@ -92,6 +92,7 @@ AROS_CLI_SRCS = tools/bfs.c tools/bfs_common.c \
 	tools/bfs_format.c tools/bfs_snapshot.c tools/bfs_check.c
 AROS_CLI_OBJS = $(patsubst %.c,$(BUILD_AROS)/%.o,$(AROS_CLI_SRCS))
 AROS_TEST_OBJS = $(BUILD_AROS)/tools/bfs-test.o
+AROS_BENCH_OBJS = $(BUILD_AROS)/tools/fs-compare-bench.o
 HOST_CORE_OBJS = $(patsubst src/core/%.c,$(BUILD_HOST)/obj/core/%.o,$(CORE_SRC))
 HOST_POSIX_OBJ = $(BUILD_HOST)/obj/host/posix_bio.o
 HOST_LIB = $(BUILD_HOST)/libbfs.a
@@ -123,7 +124,7 @@ AROS_DOS_NAME_TEST_BIN = $(BUILD_HOST)/test_dos_name_aros_profile
 	amiga-stresstest clean tools stress-test bench release \
 	conformance conformance-test linux-qualification-fast linux-qualification-soak \
 	linux-qualification-soak-preflight linux-qualification-soak-verify qualification-tests \
-	fault-qualification fault-qualification-verify amiga-fs-compare-bench amiga-fs-profile-bench \
+	fault-qualification fault-qualification-verify amiga-fs-compare-bench aros-fs-compare-bench amiga-sfs-quick-format amiga-fs-profile-bench \
 	core-workload-profile \
 	amiga-perf-probe-handler amiga-write-perf-probe-handler amiga-write-fs-compare-bench \
 	amiga-trace-handler amiga-trace-guest amiga-trace-capture trace-scenarios exall-capture
@@ -442,8 +443,9 @@ $(BUILD_AROS)/%.o: %.c $(AROS_HEADERS)
 	@mkdir -p $(dir $@)
 	$(AROS_CC) $(AROS_CFLAGS) -c -o $@ $<
 
-# The test program passes C strings to dos.library directly (see AMIGA_WARNINGS).
-$(AROS_TEST_OBJS): AROS_CFLAGS += -Wno-pointer-sign
+# The test and benchmark programs pass C strings to dos.library directly
+# (see AMIGA_WARNINGS).
+$(AROS_TEST_OBJS) $(AROS_BENCH_OBJS): AROS_CFLAGS += -Wno-pointer-sign
 
 $(BUILD_AROS)/bfshandler: $(AROS_OBJS)
 	$(AROS_COLLECT) --ld "$(AROS_LD)" -- -r --sysroot="$(AROS_SYSROOT)" \
@@ -452,6 +454,14 @@ $(BUILD_AROS)/bfshandler: $(AROS_OBJS)
 $(BUILD_AROS)/bfs: $(AROS_CLI_OBJS)
 	$(AROS_COLLECT) --ld "$(AROS_LD)" -- -r --sysroot="$(AROS_SYSROOT)" \
 		$(AROS_CLI_OBJS) -o $@ $(AROS_COMMAND_LIBS)
+
+# The relative filesystem benchmark on AROS x86_64 (emulator-test/aros-fs-matrix.py);
+# AROS_TOOLCHAIN and AROS_BUILD as for make aros.
+aros-fs-compare-bench: $(BUILD_AROS)/fs-compare-bench
+
+$(BUILD_AROS)/fs-compare-bench: $(AROS_BENCH_OBJS)
+	$(AROS_COLLECT) --ld "$(AROS_LD)" -- -r --sysroot="$(AROS_SYSROOT)" \
+		$(AROS_BENCH_OBJS) -o $@ $(AROS_COMMAND_LIBS)
 
 $(BUILD_AROS)/bfs-test: $(AROS_TEST_OBJS)
 	$(AROS_COLLECT) --ld "$(AROS_LD)" -- -r --sysroot="$(AROS_SYSROOT)" \
@@ -655,6 +665,15 @@ amiga-fs-compare-bench:
 		-B$(AMIGA_PREFIX)/libnix/lib/ \
 		-L$(AMIGA_PREFIX)/libnix/lib -L$(AMIGA_PREFIX)/lib \
 		-o $(BUILD_AMIGA)/$(AMIGA_COMPARE_GUEST_FILE) tools/fs-compare-bench.c -lamiga
+
+# Quick-formats SFS volumes for emulator-test/fs-matrix.sh.
+amiga-sfs-quick-format:
+	@mkdir -p $(BUILD_AMIGA)
+	$(AMIGA_CC) -std=c99 $(AMIGA_WARNINGS) -noixemul -m68020 -O2 \
+		-I$(AMIGA_PREFIX)/ndk-include \
+		-B$(AMIGA_PREFIX)/libnix/lib/ \
+		-L$(AMIGA_PREFIX)/libnix/lib -L$(AMIGA_PREFIX)/lib \
+		-o $(BUILD_AMIGA)/sfs-quick-format tools/sfs-quick-format.c -lamiga
 
 amiga-fs-profile-bench:
 	@mkdir -p $(BUILD_AMIGA)
