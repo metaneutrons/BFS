@@ -26,7 +26,7 @@ def symbols(handler):
     nm = shutil.which("m68k-amigaos-nm")
     if not nm:
         sys.exit("m68k-amigaos-nm not found")
-    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args, python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
     out = subprocess.run([nm, "-n", handler], capture_output=True, text=True,  # nosec B603
                          check=True).stdout
     table = []
@@ -104,7 +104,7 @@ def map_symbols(map_path):
         label = obj.rsplit("/", 1)[-1]
         asm = obj[:-2] + ".s"
         sections = code_sections(asm) if os.path.exists(asm) else {}
-        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args, python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         out = subprocess.run([objdump, "-t", obj], capture_output=True,  # nosec B603
                              text=True, check=True).stdout
         for sym in out.splitlines():

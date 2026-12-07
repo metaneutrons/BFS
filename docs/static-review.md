@@ -146,3 +146,11 @@ Reviewed false positives, annotated per call or member:
 
 The copy annotations follow the rule above: Flawfinder's single call and Opengrep's
 `c_buffer_rule-memcpy-CopyMemory` only.
+
+## 68k PC profiler
+
+Reviewed false positives, annotated per call:
+
+| Location | Evidence |
+| --- | --- |
+| `pc-profile-report.py`, `subprocess.run` of `m68k-amigaos-nm` and `m68k-amigaos-objdump` | The executable comes from `shutil.which` for a fixed tool name; the arguments are a list (no shell) holding a fixed option and a file path the operator passed or the link map names. Opengrep's `dangerous-subprocess-use-tainted-env-args` and `dangerous-subprocess-use-audit` are suppressed on these two calls only, as in `release_integrity.py`. |
