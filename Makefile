@@ -120,6 +120,7 @@ AROS_DOS_NAME_TEST_BIN = $(BUILD_HOST)/test_dos_name_aros_profile
 
 # ── Phony targets ───────────────────────────────────────────
 .PHONY: setup check repository-audit quality-gates shellcheck actionlint secrets-scan analyze \
+	codacy-setup codacy-check \
 	host-test coverage sanitize amiga aros aros-ci-test aros-nx-check aros-nx-check-sources morphos \
 	amiga-stresstest clean tools stress-test bench release \
 	conformance conformance-test linux-qualification-fast linux-qualification-soak \
@@ -221,6 +222,19 @@ actionlint:
 
 secrets-scan:
 	@gitleaks git --redact --verbose .
+
+# Local approximation of the Codacy pull request gate (see CONTRIBUTING.md).
+# codacy-setup needs network access once; codacy-check runs offline.
+CODACY_PROVISION_FILES = .codacy/codacy.config.json tools/codacy-new-issues.py tools/bfs-test.c \
+	tools/check-no-binaries.sh .github/workflows/ci.yml README.md
+
+codacy-setup:
+	@command -v npm >/dev/null 2>&1 || { echo "npm is required (brew install node)" >&2; exit 1; }
+	@npm ci --prefix tools/codacy --no-fund --no-audit
+	@python3 tools/codacy-new-issues.py --setup $(CODACY_PROVISION_FILES)
+
+codacy-check:
+	@python3 tools/codacy-new-issues.py $(if $(CODACY_BASE),--base $(CODACY_BASE))
 
 analyze:
 	@clang --analyze -Xanalyzer -analyzer-output=text \

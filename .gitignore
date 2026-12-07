@@ -5,6 +5,12 @@ dist*/
 *.d
 *.gcov
 
+# Pinned Node tooling (tools/codacy), installed by make codacy-setup
+node_modules/
+# Codacy Analysis CLI working files; .codacy/codacy.config.json stays tracked
+.codacy/*
+!.codacy/codacy.config.json
+
 # Generated Python bytecode
 __pycache__/
 *.py[cod]

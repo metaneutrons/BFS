@@ -10,6 +10,16 @@ updates:
     open-pull-requests-limit: 5
     labels:
       - dependencies
+  - package-ecosystem: npm
+    directory: /tools/codacy
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
   - package-ecosystem: github-actions
     directory: /
     schedule:
