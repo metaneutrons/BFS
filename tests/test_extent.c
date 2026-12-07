@@ -285,6 +285,31 @@ static void test_truncate_inside_extent(void)
 
 /* ── Test: large file (many extents) ───────────────────────── */
 
+/* A reserved block never enters a file: alone, at either end of a run, or
+ * inside one. The neighbours outside the run stay usable. */
+static void test_reserved_blocks_rejected(void)
+{
+    unlink(TEST_IMG);
+    bfs_bio_t *bio = bio_emu_create(TEST_IMG, BLK_SIZE, BLK_COUNT);
+    TEST_ASSERT(bio != NULL);
+    bfs_freespace_t *fs = make_fs(bio);
+    TEST_ASSERT(fs->reserve_count > 0);
+    bfs_blk_t reserved = fs->reserve[fs->reserve_count - 1];
+    TEST_ASSERT(reserved > DATA_START + 2);
+
+    bfs_extent_tree_t et;
+    bfs_extent_init(&et, bio, fs, BFS_BLK_NULL, 1);
+    TEST_ASSERT_EQ(bfs_extent_map_block(&et, 0, reserved, 0), BFS_ERR_INVAL);
+    TEST_ASSERT_EQ(bfs_extent_map_run(&et, 0, reserved, 2), BFS_ERR_INVAL);
+    TEST_ASSERT_EQ(bfs_extent_map_run(&et, 0, reserved - 1, 2), BFS_ERR_INVAL);
+    TEST_ASSERT_EQ(bfs_extent_map_run(&et, 0, reserved - 2, 5), BFS_ERR_INVAL);
+
+    bfs_blk_t result;
+    TEST_ASSERT_EQ(bfs_extent_lookup(&et, 0, &result), BFS_ERR_NOTFOUND);
+    bfs_bio_close(bio);
+    unlink(TEST_IMG);
+}
+
 static void test_large_file(void)
 {
     unlink(TEST_IMG);
@@ -321,4 +346,5 @@ TEST_SUITE_BEGIN("Extent Tree")
     TEST_RUN(test_truncate_all);
     TEST_RUN(test_truncate_inside_extent);
     TEST_RUN(test_large_file);
+    TEST_RUN(test_reserved_blocks_rejected);
 TEST_SUITE_END()
