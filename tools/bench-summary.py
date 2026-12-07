@@ -55,11 +55,13 @@ def summarize(prefix, suffix):
     for phase in phases:
         bfs = [int(b[phase]) for b, _ in rows]
         pfs3 = [int(p[phase]) for _, p in rows]
-        ratios = [b / p for b, p in zip(bfs, pfs3)]
+        # A phase faster than the timer resolution can read 0 µs; such a run
+        # gives no ratio for that phase.
+        ratios = [b / p for b, p in zip(bfs, pfs3) if p > 0] or [float("nan")]
         over = sum(ratio > LIMIT for ratio in ratios)
         print(f"{phase[:-3]:<{phase_width}} {statistics.mean(bfs):10.0f} {variation(bfs):5.1f} "
               f"{statistics.mean(pfs3):10.0f} {variation(pfs3):5.1f} "
-              f"{statistics.mean(bfs) / statistics.mean(pfs3):6.2f} "
+              f"{statistics.mean(bfs) / max(statistics.mean(pfs3), 1):6.2f} "
               f"{min(ratios):5.2f}-{max(ratios):<6.2f} {statistics.median(ratios):6.2f} "
               f"{over:>2}/{len(rows)}")
 

@@ -259,6 +259,50 @@ BFS in odd runs and with PFS3 in even runs, and keeps each run below
 then prints per phase the means, their variation, the ratio of means, the
 per-run ratio range and median, and how many runs exceed five times PFS3.
 
+### Relative comparison of five filesystems
+
+`emulator-test/fs-matrix.sh LABEL COUNT` runs the same checked compare workload
+on BFS, PFS3, SFS, FFS and FAT in one FS-UAE system (A1200, 68040), one RDB HDF
+with an equal 255.5 MiB partition per filesystem. Run i starts with filesystem
+(i − 1) mod 5 and continues in list order, so with a COUNT that is a multiple of
+five every filesystem takes every position equally often. Each filesystem keeps
+its own format defaults: BFS is formatted on the host with 4 KiB blocks, PFS3,
+FFS (DOS\3 from the Kickstart ROM) and FAT (fat95) with `C:Format`, SFS with
+`tools/sfs-quick-format.c`, because SmartFilesystem does not answer the
+`ACTION_FORMAT` that `C:Format` sends and its own `SFSformat` waits for RETURN on
+an interactive console. SFS keeps its default Recycled directory unless
+`BFS_SFS_NORECYCLED=1`; `BFS_MATRIX_FILESYSTEMS` selects a subset.
+`tools/fetch-bench-filesystems.sh` fetches SmartFilesystem 1.279 and fat95 3.18
+from Aminet, checks the archives against pinned SHA-256 digests and places the
+handlers in `emulator-test/.cache`; build the guest tools with
+`make amiga-fs-compare-bench amiga-sfs-quick-format`.
+
+`tools/fs-matrix-summary.py LABEL [--ref pfs3]` prints per phase the median over
+runs of each filesystem's time divided by the reference's time in the same run,
+and the geometric mean of these ratios over all phases and over the phases
+without ExAll. Only runs in which every filesystem passed count.
+
+`emulator-test/aros-fs-matrix.py` does the same on native AROS x86_64 in QEMU
+(KVM by default): it extends an AROS boot ISO by the BFS handler, the AROS
+build of the benchmark (`make aros-fs-compare-bench`), one Mountlist per
+filesystem and an S:User-Startup, gives each filesystem an empty 256 MiB raw
+disk on the q35 AHCI ports and uses the ISO's own pfs3, sfs, afs (FFS) and fat
+handlers with `SYS:System/Format`. The guest copies its outputs to
+`BFS0:fsm-results` and powers off; the runner reads them through `bfs mount`
+(FUSE) into the same layout, so the same summary applies. On a GPT hybrid ISO,
+as the vanilla nightlies are, the runner rebuilds only the BIOS El Torito boot
+image.
+
+Both runners measure without a commit by default, so a filesystem that defers
+its writes past `Close` looks faster than one that writes at once.
+`BFS_MATRIX_MODE=durable` (FS-UAE) and `--mode durable` (AROS) run the
+workload's durable mode instead, in which every timed write phase ends with an
+`ACTION_FLUSH` to its volume. On AROS, `--test BFS-TEST` also runs the given
+AROS build of `bfs-test` on `BFS0:` before the benchmarks and fails the run
+unless its log summary shows every test passed, and `--serial` boots with
+`debug=serial` and writes COM1 to `LABEL-I/serial.log`. `--no-kvm` runs QEMU
+without KVM (TCG), which shows how much of a KVM result comes from the host.
+
 Set `BFS_BENCH_MODE=durable-compare` to run the same workload with an
 `ACTION_FLUSH` to the volume at the end of the create, write and delete phases,
 inside the timed region. Each filesystem then pays for its own commit within
