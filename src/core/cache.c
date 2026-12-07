@@ -230,10 +230,12 @@ static bfs_err_t cache_write_blocks(bfs_bio_t *bio, bfs_blk_t blk, uint32_t coun
     bfs_cache_t *c = (bfs_cache_t *)bio;
     cache_note_mutation(c);
     bfs_err_t err = bfs_bio_write_blocks(c->dev, blk, count, buf, written);
-    for (uint32_t i = 0; i < c->num_slots; i++) {
-        bfs_cache_slot_t *slot = &c->slots[i];
-        if (slot->blk == UINT32_MAX || slot->blk < blk || slot->blk - blk >= count)
-            continue;
+    /* Like cache_range_resident: a short range looks its blocks up, a long
+     * one scans the slots. Both see each resident block of the range once. */
+    bool lookup = count <= c->num_slots;
+    for (uint32_t i = 0; i < (lookup ? count : c->num_slots); i++) {
+        bfs_cache_slot_t *slot = lookup ? cache_find(c, blk + i) : &c->slots[i];
+        if (!slot || slot->blk == UINT32_MAX || slot->blk - blk >= count) continue;
         if (err != BFS_OK && slot->blk - blk >= *written) {
             cache_drop_slot(c, slot);
             continue;
