@@ -322,6 +322,24 @@ expensive functions of each phase. The counts are x86 host instructions; they
 show relative cost and regressions, not 68k cycles, because CRC and memory
 copies use assembler routines on the Amiga.
 
+To see where the handler itself spends 68k time, use the PC profiler. Build
+the handler object by object with `emulator-test/pc-profile-build.sh OUT_DIR`
+(it checks that the code equals `make amiga`; extra arguments such as
+`-fno-inline-small-functions` give a diagnostic variant whose profile splits
+inlined callers), build `make amiga-pc-profile`, then run
+`BFS_PC_SYMBOLS=OUT_DIR/bfshandler.map emulator-test/pc-profile.sh RUN_DIR
+OUT_DIR/bfshandler build/amiga/fs-pc-profile exnext create delete read append4k
+append1k`. A CIA-B timer samples the program counter of the handler task at
+about 10 kHz while each workload runs on BFS and PFS3; `tools/pc-profile-report.py`
+prints a flat profile per function, static functions included. Treat it as a
+way to find candidates, not as a gain estimate: FS-UAE delivers the interrupts
+at uneven points, so single instructions and small functions are unreliable,
+and a candidate needs an interleaved `bench-series.sh` comparison. Known
+limitation: some boots stop responding after a few profiler runs, on BFS and
+PFS3 alike; the runner then ends at `BFS_PC_TIMEOUT` (default 1800 s) and the
+completed workloads keep their samples. Run fewer workloads per boot if that
+happens.
+
 For diagnostic phase profiling, build `make amiga-fs-profile-bench`, set
 `BFS_BENCH_MODE=profile`, and use a new `BFS_BENCH_RUN_DIR` with the same builder and
 runner. This measures fresh-file and same-file overwrite calls separately from
