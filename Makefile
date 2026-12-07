@@ -125,7 +125,7 @@ AROS_DOS_NAME_TEST_BIN = $(BUILD_HOST)/test_dos_name_aros_profile
 	amiga-stresstest clean tools stress-test bench release \
 	conformance conformance-test linux-qualification-fast linux-qualification-soak \
 	linux-qualification-soak-preflight linux-qualification-soak-verify qualification-tests \
-	fault-qualification fault-qualification-verify amiga-fs-compare-bench aros-fs-compare-bench amiga-sfs-quick-format amiga-fs-profile-bench \
+	fault-qualification fault-qualification-verify amiga-fs-compare-bench aros-fs-compare-bench amiga-sfs-quick-format amiga-fs-profile-bench amiga-pc-profile \
 	core-workload-profile \
 	amiga-perf-probe-handler amiga-write-perf-probe-handler amiga-write-fs-compare-bench \
 	amiga-trace-handler amiga-trace-guest amiga-trace-capture trace-scenarios exall-capture
@@ -696,6 +696,15 @@ amiga-fs-profile-bench:
 		-B$(AMIGA_PREFIX)/libnix/lib/ \
 		-L$(AMIGA_PREFIX)/libnix/lib -L$(AMIGA_PREFIX)/lib \
 		-o $(BUILD_AMIGA)/fs-profile-bench tools/fs-profile-bench.c -lamiga
+
+# Statistical 68k PC profiler for emulator-test/pc-profile.sh. Diagnostic only.
+amiga-pc-profile:
+	@mkdir -p $(BUILD_AMIGA)
+	$(AMIGA_CC) -std=c99 $(AMIGA_WARNINGS) -noixemul -m68020 -O2 \
+		-Isrc/amiga -I$(AMIGA_PREFIX)/ndk-include \
+		-B$(AMIGA_PREFIX)/libnix/lib/ \
+		-L$(AMIGA_PREFIX)/libnix/lib -L$(AMIGA_PREFIX)/lib \
+		-o $(BUILD_AMIGA)/fs-pc-profile tools/fs-pc-profile.c -lamiga
 
 amiga-bench:
 	@mkdir -p $(BUILD_AMIGA)
