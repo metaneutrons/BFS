@@ -1,0 +1,9 @@
+{
+  "name": "bfs-codacy-local",
+  "private": true,
+  "description": "Pinned Codacy Analysis CLI for the local pre-push check",
+  "license": "MPL-2.0",
+  "dependencies": {
+    "@codacy/analysis-cli": "0.35.0"
+  }
+}

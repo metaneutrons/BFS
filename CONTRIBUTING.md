@@ -13,6 +13,40 @@ make setup
 make repository-audit quality-gates
 ```
 
+### Local Codacy check
+
+Codacy blocks a pull request that adds a new issue. The pre-push hook approximates that gate
+before the push: `tools/codacy-new-issues.py` exports each pushed commit and its merge base with
+`origin/main`, analyzes the changed files in both with the Codacy Analysis CLI, and fails when the
+commit adds a finding. Line numbers are ignored, so moved code does not count as new. Only
+committed content is analyzed; uncommitted edits in the working tree have no effect. A run takes
+about ten seconds.
+
+Install the pinned CLI (`tools/codacy/package-lock.json`) and its analyzers once, with network
+access:
+
+```sh
+make codacy-setup
+```
+
+The check then runs offline. `make codacy-check` runs it for `HEAD` by hand, and
+`make codacy-check CODACY_BASE=<commit>` compares against another base. When the CLI is not set
+up, the hook fails with a pointer to `make codacy-setup`. To push without the check, for example
+on a machine without Node.js, skip only this command with `LEFTHOOK_EXCLUDE=codacy git push`
+instead of `--no-verify`; the Codacy check in the pull request remains authoritative.
+
+`.codacy/codacy.config.json` holds the local pattern set. It starts from the tools and patterns of
+Codacy's default coding standard (`codacy-analysis init --default`), which is the standard this
+repository uses on Codacy. The repository's exact pattern list needs an API token
+(`init --remote`), so the set was calibrated on 7 December 2026 against the 569 findings that
+Codacy's public issue search reports for `main`. Patterns that report findings locally but none on
+Codacy are disabled (among them `Lizard_ccn-minor`, `cppcheck_missingInclude`, pydocstyle and
+pycodestyle), and patterns Codacy reports that the default lacks are enabled
+(`Lizard_nloc-medium`, the Flawfinder and Opengrep `memcpy` rules). RuboCop, Brakeman, PMD and
+ESLint are left out: the repository has no Ruby, Java or JavaScript sources beyond a Homebrew
+formula, and CLI 0.35.0 reinstalls RuboCop on every run. A finding the server would raise for a
+pattern without any occurrence on `main` can therefore still be missed locally.
+
 The Amiga integration suite additionally requires FS-UAE and Internet access for its first,
 checksum-verified AROS ROM download. Optional BFS/PFS3 benchmarks require legally obtained local
 AmigaOS, PFS3, and DiskSpeed assets; see `emulator-test/README.md` for the local setup.

@@ -20,3 +20,6 @@ pre-push:
       run: sh scripts/hooks/check-push-secrets.sh
     repository-audit:
       run: make repository-audit
+    codacy:
+      run: python3 tools/codacy-new-issues.py --pre-push
+      use_stdin: true
