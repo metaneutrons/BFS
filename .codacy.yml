@@ -7,3 +7,5 @@ engines:
 # (copied tests, probe sources and one-off summaries), not shipped code.
 exclude_paths:
   - "docs/qualification/evidence/**"
+  # Generated npm lockfile of the pinned local Codacy CLI.
+  - "tools/codacy/package-lock.json"

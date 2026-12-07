@@ -45,7 +45,12 @@ pycodestyle), and patterns Codacy reports that the default lacks are enabled
 (`Lizard_nloc-medium`, the Flawfinder and Opengrep `memcpy` rules). RuboCop, Brakeman, PMD and
 ESLint are left out: the repository has no Ruby, Java or JavaScript sources beyond a Homebrew
 formula, and CLI 0.35.0 reinstalls RuboCop on every run. A finding the server would raise for a
-pattern without any occurrence on `main` can therefore still be missed locally.
+pattern without any occurrence on `main` can therefore still be missed locally. Codacy does not
+analyze `**/release/**` (it reports nothing under `tools/release`), so the local set excludes it
+too; the patterns Codacy raised on the pull request that introduced this check (Bandit B404 and
+B607, Opengrep `dangerous-subprocess-use-audit`) are enabled. Codacy's public pull request issue
+list (`/api/v3/analysis/organizations/gh/metaneutrons/repositories/BFS/pull-requests/<n>/issues`)
+shows which patterns a server run raised and is the input for further calibration.
 
 The Amiga integration suite additionally requires FS-UAE and Internet access for its first,
 checksum-verified AROS ROM download. Optional BFS/PFS3 benchmarks require legally obtained local

@@ -4,7 +4,7 @@
 import importlib.util
 import os
 from pathlib import Path
-import subprocess
+import subprocess  # nosec B404 - runs git for the export probes
 import tempfile
 import unittest
 from unittest import mock
@@ -22,7 +22,7 @@ def finding(path, line, pattern="Prospector_pyflakes", message="f-string is miss
 
 
 def git_in(cwd, *args):
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)  # nosec B603
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)  # nosec B603 B607
 
 
 class NewIssueTests(unittest.TestCase):

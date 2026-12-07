@@ -57,7 +57,7 @@ def clean_env(**extra: str) -> dict[str, str]:
 
 def git(*args: str) -> str:
     """Run git in the repository root and return its standard output."""
-    result = subprocess.run(  # nosec B603 - fixed git argv, no shell
+    result = subprocess.run(  # nosec B603 B607 - fixed git argv from PATH, no shell
         ["git", *args], cwd=ROOT, env=clean_env(), check=True,
         capture_output=True, text=True,
     )
@@ -91,7 +91,7 @@ def export_tree(commit: str, target: Path, paths: list[str]) -> None:
     target.mkdir(parents=True)
     present = git("ls-tree", "-r", "--name-only", commit, "--", *paths).split() if paths else []
     if present:
-        archive = subprocess.run(  # nosec B603 - fixed git argv, no shell
+        archive = subprocess.run(  # nosec B603 B607 - fixed git argv from PATH, no shell
             ["git", "archive", "--format=tar", commit, "--", *present],
             cwd=ROOT, env=clean_env(), check=True, capture_output=True,
         )
@@ -125,7 +125,8 @@ def analyze(tree: Path, files: list[str], config: Path) -> dict:
 
 def run_cli(argv: list[str], cwd: Path) -> subprocess.CompletedProcess:
     """Run the pinned Codacy CLI without its network update check."""
-    return subprocess.run(  # nosec B603 - pinned local CLI, no shell
+    # The argv starts with the pinned CLI path; callers pass fixed options and file names.
+    return subprocess.run(  # nosec B603 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         argv, cwd=cwd, env=clean_env(CODACY_DISABLE_UPDATE_CHECK="1"),
         capture_output=True, text=True,
     )

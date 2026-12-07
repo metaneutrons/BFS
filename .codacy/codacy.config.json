@@ -2523,6 +2523,12 @@
         },
         {
           "patternId": "Semgrep_c_buffer_rule-memcpy-CopyMemory"
+        },
+        {
+          "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit"
+        },
+        {
+          "patternId": "Semgrep_python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1"
         }
       ],
       "exclude": [
@@ -3391,6 +3397,9 @@
         },
         {
           "patternId": "PyLintPython3_W1307"
+        },
+        {
+          "patternId": "PyLintPython3_C0123"
         }
       ]
     },
@@ -3663,11 +3672,19 @@
         },
         {
           "patternId": "Bandit_B702"
+        },
+        {
+          "patternId": "Bandit_B404"
+        },
+        {
+          "patternId": "Bandit_B607"
         }
       ]
     }
   ],
   "exclude": [
+    "**/release/**",
+    "tools/codacy/package-lock.json",
     "docs/qualification/evidence/**"
   ]
 }
