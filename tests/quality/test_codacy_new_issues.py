@@ -47,6 +47,11 @@ class NewIssueTests(unittest.TestCase):
         head = [finding("a.c", 1, "Lizard_nloc-medium", "f has 60 NLOC")]
         self.assertEqual(head, CHECK.new_issues(base, head, {}))
 
+    def test_missing_file_findings_of_the_partial_export_are_ignored(self):
+        head = [finding("run.sh", 4, "shellcheck_SC1091", "Not following: lib.sh"),
+                finding("a.c", 2, "cppcheck_missingInclude", "Include file not found")]
+        self.assertEqual([], CHECK.new_issues([], head, {}))
+
     def test_message_whitespace_is_ignored(self):
         base = [finding("a.py", 1, message="line  too\nlong")]
         head = [finding("a.py", 1, message="line too long")]

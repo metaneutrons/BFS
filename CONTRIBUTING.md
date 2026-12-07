@@ -35,22 +35,28 @@ up, the hook fails with a pointer to `make codacy-setup`. To push without the ch
 on a machine without Node.js, skip only this command with `LEFTHOOK_EXCLUDE=codacy git push`
 instead of `--no-verify`; the Codacy check in the pull request remains authoritative.
 
-`.codacy/codacy.config.json` holds the local pattern set. It starts from the tools and patterns of
-Codacy's default coding standard (`codacy-analysis init --default`), which is the standard this
-repository uses on Codacy. The repository's exact pattern list needs an API token
-(`init --remote`), so the set was calibrated on 7 December 2026 against the 569 findings that
-Codacy's public issue search reports for `main`. Patterns that report findings locally but none on
-Codacy are disabled (among them `Lizard_ccn-minor`, `cppcheck_missingInclude`, pydocstyle and
-pycodestyle), and patterns Codacy reports that the default lacks are enabled
-(`Lizard_nloc-medium`, the Flawfinder and Opengrep `memcpy` rules). RuboCop, Brakeman, PMD and
-ESLint are left out: the repository has no Ruby, Java or JavaScript sources beyond a Homebrew
-formula, and CLI 0.35.0 reinstalls RuboCop on every run. A finding the server would raise for a
-pattern without any occurrence on `main` can therefore still be missed locally. Codacy does not
-analyze `**/release/**` (it reports nothing under `tools/release`), so the local set excludes it
-too; the patterns Codacy raised on the pull request that introduced this check (Bandit B404 and
-B607, Opengrep `dangerous-subprocess-use-audit`) are enabled. Codacy's public pull request issue
-list (`/api/v3/analysis/organizations/gh/metaneutrons/repositories/BFS/pull-requests/<n>/issues`)
-shows which patterns a server run raised and is the input for further calibration.
+`.codacy/codacy.config.json` holds the local pattern set. It is the repository's configuration on
+Codacy, fetched on 7 December 2026 with `codacy-analysis init --remote gh metaneutrons BFS` and an
+API token (`CODACY_API_TOKEN` or a repository token in `CODACY_PROJECT_TOKEN`), with these local
+deviations:
+
+- RuboCop, Brakeman, PMD and ESLint are left out. The repository has no Java sources, its
+  JavaScript lives only under the excluded qualification evidence, and its only Ruby file is a
+  Homebrew formula; CLI 0.35.0 would also reinstall RuboCop on every run.
+- Opengrep keeps only the rules for languages the repository contains (Python, C, shell, YAML,
+  JSON, Ruby, Dockerfile, plus the generic and Codacy rule packs). The remaining rules cannot match
+  and include C# rules that the local Opengrep cannot parse.
+- The exclusions are the globs `**/release/**`, `docs/qualification/evidence/**` and
+  `tools/codacy/package-lock.json` instead of the server's expanded list of ignored files. Codacy
+  reports nothing under `tools/release`.
+- `tools/codacy-new-issues.py` ignores `cppcheck_missingInclude`, `cppcheck_missingIncludeSystem`
+  and `shellcheck_SC1091`, because only the changed files are exported and an include or sourced
+  script outside them is missing locally.
+
+After a pattern change on Codacy, refresh the file with the same command, `--dry-run` and the
+deviations above. Codacy's public pull request issue list
+(`/api/v3/analysis/organizations/gh/metaneutrons/repositories/BFS/pull-requests/<n>/issues`)
+shows which patterns a server run raised and checks the local set against it.
 
 The Amiga integration suite additionally requires FS-UAE and Internet access for its first,
 checksum-verified AROS ROM download. Optional BFS/PFS3 benchmarks require legally obtained local

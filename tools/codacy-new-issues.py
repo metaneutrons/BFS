@@ -35,6 +35,13 @@ CLI = ROOT / "tools" / "codacy" / "node_modules" / ".bin" / "codacy-analysis"
 CONFIG = Path(".codacy") / "codacy.config.json"
 SETTINGS = [str(CONFIG), ".codacy.yml"]
 ZERO_SHA = "0" * 40
+# Only the changed files are exported, so an include or a sourced script
+# outside them is missing locally while Codacy sees the whole tree.
+EXPORT_ARTIFACTS = frozenset({
+    "cppcheck_missingInclude",
+    "cppcheck_missingIncludeSystem",
+    "shellcheck_SC1091",
+})
 SETUP_HINT = "run `make codacy-setup` once (needs network access)"
 
 
@@ -166,6 +173,8 @@ def new_issues(base: list[dict], head: list[dict], rename: dict[str, str]) -> li
     remaining = collections.Counter(issue_key(item, rename) for item in base)
     added = []
     for item in head:
+        if item.get("patternId") in EXPORT_ARTIFACTS:
+            continue
         key = issue_key(item, {})
         if remaining[key] > 0:
             remaining[key] -= 1
