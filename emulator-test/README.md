@@ -330,15 +330,16 @@ inlined callers), build `make amiga-pc-profile`, then run
 `BFS_PC_SYMBOLS=OUT_DIR/bfshandler.map emulator-test/pc-profile.sh RUN_DIR
 OUT_DIR/bfshandler build/amiga/fs-pc-profile exnext create delete read append4k
 append1k`. A CIA-B timer samples the program counter of the handler task at
-about 10 kHz while each workload runs on BFS and PFS3; `tools/pc-profile-report.py`
+up to about 10 kHz while each workload runs on BFS and PFS3; `tools/pc-profile-report.py`
 prints a flat profile per function, static functions included. Treat it as a
 way to find candidates, not as a gain estimate: FS-UAE delivers the interrupts
 at uneven points, so single instructions and small functions are unreliable,
-and a candidate needs an interleaved `bench-series.sh` comparison. Known
-limitation: some boots stop responding after a few profiler runs, on BFS and
-PFS3 alike; the runner then ends at `BFS_PC_TIMEOUT` (default 1800 s) and the
-completed workloads keep their samples. Run fewer workloads per boot if that
-happens.
+and a candidate needs an interleaved `bench-series.sh` comparison. The timer
+is one-shot and re-armed after each interrupt, so a briefly slow emulated CPU
+stretches the interval instead of queueing interrupts. Some boots with the
+timer still stop responding (none without it), more often when the host is
+busy; the cause is not known. The runner then ends at `BFS_PC_TIMEOUT`
+(default 1800 s) and the completed workloads keep their samples.
 
 For diagnostic phase profiling, build `make amiga-fs-profile-bench`, set
 `BFS_BENCH_MODE=profile`, and use a new `BFS_BENCH_RUN_DIR` with the same builder and
