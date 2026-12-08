@@ -85,7 +85,7 @@ before attempting a format. See [packet contracts](amiga-packets.md).
 
 Volumes formatted with on-disk format v2 are readable by v0.1 drivers only. To
 move such a volume to v3, copy its data with a v0.1 driver, install this
-driver, and format the volume.
+driver, and format the volume with `bfs format DRIVE: NAME FORCE`.
 
 Formatting is possible on the Amiga because the handler accepts
 `ACTION_FORMAT` on a medium that holds only older BFS formats: at least one
@@ -93,8 +93,10 @@ intact superblock copy carries an older version, and no intact copy in slot A
 or in slot B at any representable geometry carries a newer version or an
 unknown option bit. Damaged copies do not count either way. For such a medium
 `BFS_ACTION_FORMAT_ERROR` returns `BFS_FORMAT_REPLACEABLE` as its secondary
-result, so `bfs format` prints the diagnosis and then formats. A newer format
-is never overwritten through the handler. Formatting stays an explicit,
+result, so `bfs format` prints the diagnosis and formats when the command
+carries `FORCE`; without it, the command stops after the diagnosis. A mounted
+BFS volume is likewise replaced only with `FORCE`. A newer format is never
+overwritten through the handler. Formatting stays an explicit,
 destructive command, as it is for a foreign filesystem on the same partition.
 
 ## Geometry
