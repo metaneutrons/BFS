@@ -3,7 +3,7 @@
  * fs-pc-profile — statistical PC profiler for a filesystem handler
  *
  * Diagnostic guest tool for FS-UAE (68020+, AmigaOS 2.04+). A free CIA-B
- * timer raises level-6 interrupts at a fixed rate. A stub in the level-6
+ * timer, re-armed after each interrupt, raises level-6 interrupts. A stub in the level-6
  * autovector records the interrupted program counter whenever the handler
  * process of DRIVE is the running task, then continues into the original
  * vector. The workload runs between enabling and disabling the sampler, so
@@ -58,7 +58,7 @@ static void append_str(char *dst, const char *src)
 
 #define MAX_SAMPLES   (256UL * 1024UL)
 #define MAX_SEGMENTS  16
-#define TIMER_TICKS   71u /* about 10 kHz of E clock (709379 Hz PAL) */
+#define TIMER_TICKS   71u /* at most about 10 kHz of E clock (709379 Hz PAL) */
 
 extern struct ExecBase *SysBase;
 struct DosLibrary *DOSBase;
@@ -145,12 +145,22 @@ static void cia_able(struct Library *res, WORD mask)
                      : "d1", "a0", "a1", "cc", "memory");
 }
 
-/* Called by ciab.resource for every timer interrupt; the stub has sampled. */
-static ULONG timer_server(void) { return 0; }
-
 static struct Interrupt timer_interrupt;
 static struct Library *CiabBase;
 static WORD timer_bit = -1;
+
+/* Called by ciab.resource for every timer interrupt; the stub has sampled.
+ * The timer runs one-shot and is re-armed only here, so the next interrupt
+ * comes TIMER_TICKS after this one was served. A free-running timer at this
+ * rate hung about half the FS-UAE boots: when the emulated CPU briefly got
+ * fewer cycles, back-to-back interrupts left no time for tasks. */
+static ULONG timer_server(void)
+{
+    volatile struct CIA *ciab = (struct CIA *)0xbfd000;
+    if (timer_bit == CIAICRB_TA) ciab->ciacra |= CIACRAF_LOAD | CIACRAF_START;
+    else if (timer_bit == CIAICRB_TB) ciab->ciacrb |= CIACRBF_LOAD | CIACRBF_START;
+    return 0;
+}
 
 static BOOL timer_start(void)
 {
@@ -165,14 +175,14 @@ static BOOL timer_start(void)
         ciab->ciacra &= (UBYTE)~(CIACRAF_START | CIACRAF_RUNMODE | CIACRAF_INMODE);
         ciab->ciatalo = (UBYTE)(TIMER_TICKS & 0xff);
         ciab->ciatahi = (UBYTE)(TIMER_TICKS >> 8);
-        ciab->ciacra |= CIACRAF_LOAD | CIACRAF_START;
+        ciab->ciacra |= CIACRAF_RUNMODE | CIACRAF_LOAD | CIACRAF_START;
     } else if (!cia_add(CiabBase, CIAICRB_TB, &timer_interrupt)) {
         timer_bit = CIAICRB_TB;
         ciab->ciacrb &= (UBYTE)~(CIACRBF_START | CIACRBF_RUNMODE | CIACRBF_INMODE0 |
                                  CIACRBF_INMODE1);
         ciab->ciatblo = (UBYTE)(TIMER_TICKS & 0xff);
         ciab->ciatbhi = (UBYTE)(TIMER_TICKS >> 8);
-        ciab->ciacrb |= CIACRBF_LOAD | CIACRBF_START;
+        ciab->ciacrb |= CIACRBF_RUNMODE | CIACRBF_LOAD | CIACRBF_START;
     } else {
         return FALSE;
     }
