@@ -91,8 +91,10 @@ intact superblock copy carries an older version, and no intact copy in slot A
 or in slot B at any representable geometry carries a newer version or an
 unknown option bit. Damaged copies do not count either way. For such a medium
 `BFS_ACTION_FORMAT_ERROR` returns `BFS_FORMAT_REPLACEABLE` as its secondary
-result, so `bfs format` prints the diagnosis and then formats. A newer format
-is never overwritten through the handler. Formatting stays an explicit,
+result, so `bfs format` prints the diagnosis and formats when the command
+carries `FORCE`; without it, the command stops after the diagnosis. A mounted
+BFS volume is likewise replaced only with `FORCE`. A newer format is never
+overwritten through the handler. Formatting stays an explicit,
 destructive command, as it is for a foreign filesystem on the same partition.
 
 ## Geometry

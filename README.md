@@ -208,6 +208,11 @@ bfs check Work:
 bfs info Work:
 ```
 
+`format` replaces a mounted BFS volume, or a volume of an older BFS format,
+only when `FORCE` follows the name (`bfs format Work: Work FORCE`). `info`
+shows volume name, state, block size, used and free blocks and the commit
+policy, and fails on a drive that holds no mounted BFS volume.
+
 `dir` and `inspect` show the snapshot root. `mount` exposes that same immutable
 root as a separate read-only DOS volume; it never follows later live-root
 updates. Mounted snapshots cannot be mutated or deleted until `unmount` has

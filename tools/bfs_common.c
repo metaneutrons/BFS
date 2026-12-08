@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 
 #include <exec/types.h>
+#include <dos/dosextens.h>
 #include <proto/dos.h>
 
 #include "bfs_command.h"
 #include "../include/bfs_dos_name.h"
+#include "../include/bfs_types.h"
 
 static int text_length(const char *text)
 {
@@ -97,4 +99,29 @@ int bfs_contains_slash(const char *text)
         if (*text++ == '/') return 1;
     }
     return 0;
+}
+
+int bfs_mounted_bfs(struct MsgPort *port, struct InfoData *info, int *packet_ok)
+{
+    *packet_ok = DoPkt(port, ACTION_DISK_INFO, BFS_CLI_PTR(MKBADDR(info)), 0, 0, 0, 0) != 0;
+    return *packet_ok && (ULONG)info->id_DiskType == BFS_SB_MAGIC;
+}
+
+void bfs_volume_name(const struct InfoData *info, char *name, int capacity)
+{
+    struct DosList *volume = (struct DosList *)BADDR(info->id_VolumeNode);
+    const UBYTE *bstr;
+    int length = 0;
+
+    name[0] = 0;
+    if (!volume) return;
+    LockDosList(LDF_VOLUMES | LDF_READ);
+    bstr = (const UBYTE *)BADDR(volume->dol_Name);
+    if (bstr) {
+        length = (int)bfs_dos_name_length(bstr, (unsigned)capacity);
+        if (length > capacity - 1) length = capacity - 1;
+        bfs_copy(name, bfs_dos_name_text(bstr), length);
+    }
+    name[length] = 0;
+    UnLockDosList(LDF_VOLUMES | LDF_READ);
 }
