@@ -3,19 +3,25 @@
  * fs-pc-profile — statistical PC profiler for a filesystem handler
  *
  * Diagnostic guest tool for FS-UAE (68020+, AmigaOS 2.04+). A free CIA-B
- * timer, re-armed after each interrupt, raises level-6 interrupts. A stub in the level-6
- * autovector records the interrupted program counter whenever the handler
- * process of DRIVE is the running task, then continues into the original
- * vector. The workload runs between enabling and disabling the sampler, so
- * the samples show where the handler spends its time on that workload.
- * Unsampled setup ends with ACTION_FLUSH, as in fs-compare-bench.
+ * timer, re-armed after each interrupt, raises level-6 interrupts while a
+ * sampled window is open. A stub in the level-6 autovector records the
+ * interrupted program counter whenever the handler process of DRIVE is the
+ * running task in user mode, then continues into the original vector.
+ * Supervisor-mode interrupts (exec's dispatcher and idle loop, nested
+ * interrupt servers) are skipped: they would count as handler time although
+ * the handler is not running. Only the workload is sampled, so the samples
+ * show where the handler spends its time on it. Unsampled setup ends with
+ * ACTION_FLUSH, as in fs-compare-bench.
  *
  * Usage: fs-pc-profile DRIVE: WORKLOAD OUTFILE
  *   WORKLOAD: exnext | create | delete | read | append4k | append1k
  *
- * OUTFILE (big endian): "BFSPCP01", workload samples, interrupts, segment
- * count, then (start, size) per handler segment, then the sampled PCs. The
- * host script tools/pc-profile-report.py maps them to handler symbols.
+ * OUTFILE (big endian): "BFSPCP01", the workload name in 16 bytes, then
+ * samples, interrupts (sampled windows only), segment count and timer ticks,
+ * then (start, size) per handler segment, then the sampled PCs. The host
+ * script tools/pc-profile-report.py maps them to handler symbols. A sample
+ * count of MAX_SAMPLES means the buffer filled and later windows went
+ * unsampled.
  *
  * Never part of a release; the vector patch is only safe in an emulator run
  * that nothing else depends on.
@@ -84,6 +90,8 @@ __asm__(
     "    beq.s   1f\n"
     "    cmp.l   _pc_target,d0\n"
     "    bne.s   1f\n"
+    "    btst    #5,8(sp)\n"           /* S bit of the stacked SR */
+    "    bne.s   1f\n"
     "    move.l  _pc_pos,a0\n"
     "    cmp.l   _pc_end,a0\n"
     "    bcc.s   1f\n"
@@ -149,16 +157,29 @@ static struct Interrupt timer_interrupt;
 static struct Library *CiabBase;
 static WORD timer_bit = -1;
 
-/* Called by ciab.resource for every timer interrupt; the stub has sampled.
- * The timer runs one-shot and is re-armed only here, so the next interrupt
- * comes TIMER_TICKS after this one was served. A free-running timer at this
- * rate hung about half the FS-UAE boots: when the emulated CPU briefly got
- * fewer cycles, back-to-back interrupts left no time for tasks. */
-static ULONG timer_server(void)
+static void timer_arm(void)
 {
     volatile struct CIA *ciab = (struct CIA *)0xbfd000;
     if (timer_bit == CIAICRB_TA) ciab->ciacra |= CIACRAF_LOAD | CIACRAF_START;
     else if (timer_bit == CIAICRB_TB) ciab->ciacrb |= CIACRBF_LOAD | CIACRBF_START;
+}
+
+static void timer_disarm(void)
+{
+    volatile struct CIA *ciab = (struct CIA *)0xbfd000;
+    if (timer_bit == CIAICRB_TA) ciab->ciacra &= (UBYTE)~CIACRAF_START;
+    else if (timer_bit == CIAICRB_TB) ciab->ciacrb &= (UBYTE)~CIACRBF_START;
+}
+
+/* Called by ciab.resource for every timer interrupt; the stub has sampled.
+ * The timer runs one-shot and is re-armed only here, so the next interrupt
+ * comes TIMER_TICKS after this one was served. A free-running timer at this
+ * rate hung about half the FS-UAE boots: when the emulated CPU briefly got
+ * fewer cycles, back-to-back interrupts left no time for tasks. Outside a
+ * sampled window the timer stays off, so setup runs without interrupt load. */
+static ULONG timer_server(void)
+{
+    if (pc_target) timer_arm();
     return 0;
 }
 
@@ -175,14 +196,14 @@ static BOOL timer_start(void)
         ciab->ciacra &= (UBYTE)~(CIACRAF_START | CIACRAF_RUNMODE | CIACRAF_INMODE);
         ciab->ciatalo = (UBYTE)(TIMER_TICKS & 0xff);
         ciab->ciatahi = (UBYTE)(TIMER_TICKS >> 8);
-        ciab->ciacra |= CIACRAF_RUNMODE | CIACRAF_LOAD | CIACRAF_START;
+        ciab->ciacra |= CIACRAF_RUNMODE | CIACRAF_LOAD;
     } else if (!cia_add(CiabBase, CIAICRB_TB, &timer_interrupt)) {
         timer_bit = CIAICRB_TB;
         ciab->ciacrb &= (UBYTE)~(CIACRBF_START | CIACRBF_RUNMODE | CIACRBF_INMODE0 |
                                  CIACRBF_INMODE1);
         ciab->ciatblo = (UBYTE)(TIMER_TICKS & 0xff);
         ciab->ciatbhi = (UBYTE)(TIMER_TICKS >> 8);
-        ciab->ciacrb |= CIACRBF_RUNMODE | CIACRBF_LOAD | CIACRBF_START;
+        ciab->ciacrb |= CIACRBF_RUNMODE | CIACRBF_LOAD;
     } else {
         return FALSE;
     }
@@ -192,11 +213,9 @@ static BOOL timer_start(void)
 
 static void timer_stop(void)
 {
-    volatile struct CIA *ciab = (struct CIA *)0xbfd000;
     if (timer_bit < 0) return;
     cia_able(CiabBase, (WORD)(1 << timer_bit));
-    if (timer_bit == CIAICRB_TA) ciab->ciacra &= (UBYTE)~CIACRAF_START;
-    else ciab->ciacrb &= (UBYTE)~CIACRBF_START;
+    timer_disarm();
     cia_remove(CiabBase, timer_bit, &timer_interrupt);
     timer_bit = -1;
 }
@@ -271,7 +290,18 @@ static UBYTE payload[4096];
 static char drive_prefix[32];
 static struct Task *target;
 
-static void sampling(BOOL on) { pc_target = on ? (ULONG)target : 0; }
+/* Opens or closes a sampled window. Closing clears the target first, so an
+ * interrupt between the two steps does not re-arm the timer. */
+static void sampling(BOOL on)
+{
+    if (on) {
+        pc_target = (ULONG)target;
+        timer_arm();
+    } else {
+        pc_target = 0;
+        timer_disarm();
+    }
+}
 
 static void path_of(char *out, const char *dir, const char *prefix, ULONG index)
 {
@@ -379,6 +409,20 @@ static BOOL list_passes(ULONG passes)
     return ok;
 }
 
+static BOOL list_cleanup(void)
+{
+    char path[PATH_CAPACITY];
+    ULONG index;
+    BOOL ok = TRUE;
+    for (index = 0; index < LIST_COUNT; index++) {
+        path_of(path, "pcp_list", "entry", index);
+        ok = DeleteFile((STRPTR)path) && ok;
+    }
+    copy_str(path, drive_prefix, PATH_CAPACITY);
+    append_str(path, "pcp_list");
+    return DeleteFile((STRPTR)path) && ok;
+}
+
 static BOOL append(ULONG step, ULONG total)
 {
     char path[PATH_CAPACITY];
@@ -400,8 +444,10 @@ static BOOL append(ULONG step, ULONG total)
 static BOOL run(const char *workload)
 {
     ULONG round;
-    if (!strcmp(workload, "exnext"))
-        return list_setup() && flush_volume() && list_passes(40);
+    if (!strcmp(workload, "exnext")) {
+        BOOL ok = list_setup() && flush_volume() && list_passes(40);
+        return list_cleanup() && ok;
+    }
     if (!strcmp(workload, "create") || !strcmp(workload, "delete") ||
         !strcmp(workload, "read")) {
         BOOL creating = !strcmp(workload, "create");
@@ -469,6 +515,12 @@ int main(int argc, char **argv)
     for (i = 0; i < sizeof(payload); i++) payload[i] = (UBYTE)(i * 7 + 3);
     target = handler_task(argv[1]);
     buffer = AllocVec(MAX_SAMPLES * 4, MEMF_ANY);
+    if (target && !segment_count) {
+        /* Without the seglist no sample can be attributed to the handler. */
+        PutStr((STRPTR)"fs-pc-profile: no handler seglist; name the device (DH1:), "
+                       "not a volume or assign\n");
+        target = NULL;
+    }
     if (!target || !buffer) {
         PutStr((STRPTR)"fs-pc-profile: no handler task or no memory\n");
         if (buffer) FreeVec(buffer);
@@ -491,9 +543,9 @@ int main(int argc, char **argv)
     vector_remove();
     samples = (ULONG)(pc_pos - buffer);
     ok = save(argv[3], argv[2], buffer, samples) && ok;
-    Printf((STRPTR)"fs-pc-profile %s: %s, %lu samples, %lu interrupts, %lu segments\n",
-           (LONG)argv[2], (LONG)(ok ? "PASS" : "FAIL"), samples, pc_interrupts,
-           segment_count);
+    Printf((STRPTR)"fs-pc-profile %s %s: %s, %lu samples, %lu interrupts, %lu segments%s\n",
+           (LONG)argv[1], (LONG)argv[2], (LONG)(ok ? "PASS" : "FAIL"), samples, pc_interrupts,
+           segment_count, (LONG)(samples == MAX_SAMPLES ? ", BUFFER FULL" : ""));
     FreeVec(buffer);
     CloseLibrary((struct Library *)DOSBase);
     return ok ? RETURN_OK : RETURN_FAIL;
