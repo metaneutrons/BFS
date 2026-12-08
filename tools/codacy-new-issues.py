@@ -75,18 +75,22 @@ def git(*args: str) -> str:
 
 
 def changed_paths(base: str, head: str) -> list[tuple[str | None, str]]:
-    """Return (base path or None, head path) for files added or modified."""
+    """Return (base path or None, head path) for files added, modified or renamed.
+
+    NUL-separated output keeps names with spaces or non-ASCII characters
+    exactly as git stores them; without -z git quotes such names.
+    """
     pairs: list[tuple[str | None, str]] = []
-    out = git("diff", "--name-status", "-M", "--diff-filter=ACMR", base, head)
-    for line in out.splitlines():
-        fields = line.split("\t")
-        status = fields[0][:1]
-        if status in ("R", "C"):
-            pairs.append((fields[1], fields[2]))
-        elif status == "A":
-            pairs.append((None, fields[1]))
-        else:
-            pairs.append((fields[1], fields[1]))
+    fields = git("diff", "--name-status", "-z", "-M", "--diff-filter=AMR", base, head).split("\0")
+    index = 0
+    while index < len(fields) and fields[index]:
+        status = fields[index][:1]
+        if status == "R":
+            pairs.append((fields[index + 1], fields[index + 2]))
+            index += 3
+            continue
+        pairs.append((None if status == "A" else fields[index + 1], fields[index + 1]))
+        index += 2
     return pairs
 
 
@@ -94,15 +98,23 @@ def export_tree(commit: str, target: Path, paths: list[str]) -> None:
     """Materialize paths of a commit in target without touching the checkout.
 
     Only the analyzed files and the Codacy configuration are exported, which
-    keeps the check fast. Findings that depend on files outside this set,
-    such as unresolved includes, appear in base and head alike and cancel out.
+    keeps the check fast. Findings that the missing files create, such as
+    unresolved includes, appear in base and head alike and cancel out.
+    Findings that the missing files would suppress or enable (cppcheck without
+    the types and macros of an unexported header, checks that follow imports)
+    are absent on both sides here but can appear on the server, which
+    analyzes the whole tree, so this check can pass where Codacy does not.
     The CLI expects a Git repository, so the export gets an empty one.
     """
     target.mkdir(parents=True)
-    present = git("ls-tree", "-r", "--name-only", commit, "--", *paths).split() if paths else []
+    present = []
+    if paths:
+        listing = git("ls-tree", "-r", "-z", "--name-only", commit, "--", *paths)
+        present = [name for name in listing.split("\0") if name]
     if present:
+        literal = [f":(literal){name}" for name in present]
         archive = subprocess.run(  # nosec B603 B607 - fixed git argv from PATH, no shell
-            ["git", "archive", "--format=tar", commit, "--", *present],
+            ["git", "archive", "--format=tar", commit, "--", *literal],
             cwd=ROOT, env=clean_env(), check=True, capture_output=True,
         )
         subprocess.run(  # nosec B603 B607 - tar from PATH with fixed argv
@@ -203,12 +215,7 @@ def check_commit(base: str, head: str) -> list[dict]:
         head_files = [new for _, new in pairs]
         export_tree(base, work / "base", [*SETTINGS, *base_files])
         export_tree(head, work / "head", [*SETTINGS, *head_files])
-        config = work / "head" / CONFIG
-        if not config.exists():
-            # Branches cut before the configuration existed use the checkout's.
-            config = ROOT / CONFIG
-        if not config.exists():
-            raise CheckError(f"{CONFIG} is missing in {head} and in the checkout")
+        config = select_config(work)
         jobs = {"head": (work / "head", head_files)}
         if base_files:
             jobs["base"] = (work / "base", base_files)
@@ -221,13 +228,38 @@ def check_commit(base: str, head: str) -> list[dict]:
     return new_issues(base_issues, reports["head"].get("issues", []), rename)
 
 
+def select_config(work: Path) -> Path:
+    """Return the Codacy configuration both sides are analyzed with.
+
+    The base's configuration wins, so a commit that relaxes or excludes a
+    pattern cannot hide its own new findings; the server keeps its own
+    configuration until the change is synchronized. A branch cut before the
+    configuration existed uses the head's, then the checkout's.
+    """
+    base, head = work / "base" / CONFIG, work / "head" / CONFIG
+    for config in (base, head, ROOT / CONFIG):
+        if config.exists():
+            if config == base and head.exists() and head.read_bytes() != base.read_bytes():
+                print("codacy: the configuration changes here; findings use the base's")
+            return config
+    raise CheckError(f"{CONFIG} is missing in base, head and the checkout")
+
+
 def merge_base(head: str, upstream: str) -> str:
     """Return the merge base of head and upstream."""
     return git("merge-base", head, upstream).strip()
 
 
 def pushed_commits(stdin_text: str) -> list[str]:
-    """Return the local commits named in pre-push standard input."""
+    """Return the local commits named in pre-push standard input.
+
+    Git writes one line per pushed ref; a push always names at least one. Empty
+    input therefore means the hook runner did not forward it, and the check
+    must not pass as if nothing had been pushed.
+    """
+    if not stdin_text.strip():
+        raise CheckError("no pushed refs on standard input; the pre-push hook "
+                         "must forward it (run with --head instead by hand)")
     commits = []
     for line in stdin_text.splitlines():
         fields = line.split()
@@ -266,6 +298,8 @@ def run(args: argparse.Namespace) -> int:
         provision(args.setup)
         return 0
     heads = pushed_commits(sys.stdin.read()) if args.pre_push else [args.head]
+    if not heads:
+        print("codacy: the push only deletes refs; nothing to check")
     found = 0
     for head in heads:
         sha = git("rev-parse", "--verify", f"{head}^{{commit}}").strip()

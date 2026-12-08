@@ -56,6 +56,15 @@ deviations:
   The message states the file's current size, so every edit of a file above the threshold would
   otherwise count as new; Codacy keeps it as the same issue (#127 grew `src/core/dir.c` without a
   new finding). A function-level finding whose value changes still counts as new.
+- Both sides are analyzed with the base commit's configuration, so a commit that relaxes or
+  excludes a pattern cannot hide its own findings; the script says so when the configuration
+  changes.
+
+Known limits: findings that depend on files outside the exported set (cppcheck without an
+unexported header's types or macros, checks that follow imports) can appear on Codacy only. A
+branch stacked on another feature branch is compared with `origin/main`, so the lower branch's
+findings count as new; pass `CODACY_BASE` to compare with the lower branch. Without forwarded
+pre-push input the hook fails instead of passing.
 
 After a pattern change on Codacy, refresh the file with the same command, `--dry-run` and the
 deviations above. Codacy's public pull request issue list
