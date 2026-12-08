@@ -30,6 +30,21 @@ typedef struct {
      * a half-done change. Reset only by bfs_dir_init. */
     // cppcheck-suppress unusedStructMember
     bfs_err_t sticky_err;
+    /* A lookup that found no entry at all with this owner and hash, valid
+     * while the tree's root and generation are unchanged: every change to the
+     * tree's records advances one of them. An insert of that name then takes
+     * ordinal 0 without a second search. The BIO mutation epoch is not part
+     * of the guard; it guards resident node pointers, and this holds none. */
+    // cppcheck-suppress unusedStructMember
+    bool empty_valid;
+    // cppcheck-suppress unusedStructMember
+    uint32_t empty_owner;
+    // cppcheck-suppress unusedStructMember
+    uint32_t empty_hash;
+    // cppcheck-suppress unusedStructMember
+    bfs_blk_t empty_root;
+    // cppcheck-suppress unusedStructMember
+    uint32_t empty_generation;
 } bfs_dir_tree_t;
 
 /* The place of an entry in its directory's key order. */
