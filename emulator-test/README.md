@@ -336,10 +336,10 @@ way to find candidates, not as a gain estimate: FS-UAE delivers the interrupts
 at uneven points, so single instructions and small functions are unreliable,
 and a candidate needs an interleaved `bench-series.sh` comparison. The timer
 is one-shot and re-armed after each interrupt, so a briefly slow emulated CPU
-stretches the interval instead of leaving no time for tasks. A free-running
-timer at that rate hung about half the boots. If a boot still stops
-responding, the runner ends at `BFS_PC_TIMEOUT` (default 1800 s) and the
-completed workloads keep their samples.
+stretches the interval instead of queueing interrupts. Some boots with the
+timer still stop responding (none without it), more often when the host is
+busy; the cause is not known. The runner then ends at `BFS_PC_TIMEOUT`
+(default 1800 s) and the completed workloads keep their samples.
 
 For diagnostic phase profiling, build `make amiga-fs-profile-bench`, set
 `BFS_BENCH_MODE=profile`, and use a new `BFS_BENCH_RUN_DIR` with the same builder and
