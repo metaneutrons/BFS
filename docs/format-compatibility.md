@@ -66,8 +66,10 @@ remount attempts, maps them to `ERROR_NOT_IMPLEMENTED`, and refuses ordinary
 file operations on that medium. It refuses `ACTION_FORMAT` unless the medium
 carries only older BFS formats (see below). `bfs check`, including `--repair`,
 reports the incompatibility without modifying the image. The explicit
-low-level format API and the host `bfs format IMAGE` command remain
-destructive initialization paths, not migration or recovery paths.
+low-level format API remains a destructive initialization path, not a migration
+or recovery path. The host `bfs format IMAGE` command probes the image first: it
+replaces a current or older BFS volume only with `--force` and never replaces a
+newer format.
 
 The diagnosis names the detected version and the version supported by this
 driver. Older versions, newer versions and unknown option bits have distinct
@@ -83,7 +85,7 @@ before attempting a format. See [packet contracts](amiga-packets.md).
 
 Volumes formatted with on-disk format v2 are readable by v0.1 drivers only. To
 move such a volume to v3, copy its data with a v0.1 driver, install this
-driver, and format the volume.
+driver, and format the volume with `bfs format DRIVE: NAME FORCE`.
 
 Formatting is possible on the Amiga because the handler accepts
 `ACTION_FORMAT` on a medium that holds only older BFS formats: at least one
@@ -91,8 +93,10 @@ intact superblock copy carries an older version, and no intact copy in slot A
 or in slot B at any representable geometry carries a newer version or an
 unknown option bit. Damaged copies do not count either way. For such a medium
 `BFS_ACTION_FORMAT_ERROR` returns `BFS_FORMAT_REPLACEABLE` as its secondary
-result, so `bfs format` prints the diagnosis and then formats. A newer format
-is never overwritten through the handler. Formatting stays an explicit,
+result, so `bfs format` prints the diagnosis and formats when the command
+carries `FORCE`; without it, the command stops after the diagnosis. A mounted
+BFS volume is likewise replaced only with `FORCE`. A newer format is never
+overwritten through the handler. Formatting stays an explicit,
 destructive command, as it is for a foreign filesystem on the same partition.
 
 ## Geometry

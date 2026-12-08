@@ -5,11 +5,13 @@
 #include <dos/dos.h>
 #include <dos/dosextens.h>
 #include <dos/rdargs.h>
+#include <exec/memory.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
 
 #include "bfs_command.h"
 #include "commit_protocol.h"
+#include "../include/bfs_diagnostics.h"
 
 #ifndef BFS_VERSION
 #define BFS_VERSION "development"
@@ -24,7 +26,7 @@ static void usage(void)
 {
     bfs_put(VSTRING "\n\n");
     bfs_put("Usage:\n");
-    bfs_put("  bfs format DRIVE: NAME\n");
+    bfs_put("  bfs format DRIVE: NAME [FORCE]\n");
     bfs_put("  bfs snapshot create DRIVE: NAME\n");
     bfs_put("  bfs snapshot delete DRIVE: NAME\n");
     bfs_put("  bfs snapshot list DRIVE:\n");
@@ -63,9 +65,7 @@ int bfs_commit_command(const char *drive, const char *mode)
     }
     result = DoPkt(port, BFS_ACTION_COMMIT_MODE, requested, 0, 0, 0, 0);
     if (result != BFS_COMMIT_MODE_SYNC && result != BFS_COMMIT_MODE_DELAYED) {
-        bfs_put("Commit mode not available: ");
-        bfs_putnum(IoErr());
-        bfs_put("\n");
+        PrintFault(IoErr(), DOS_CSTR("bfs commit"));
         return 20;
     }
     bfs_put(drive);
@@ -73,9 +73,40 @@ int bfs_commit_command(const char *drive, const char *mode)
     return 0;
 }
 
+static void put_state(LONG state)
+{
+    if (state == ID_WRITE_PROTECTED) bfs_put("read-only\n");
+    else if (state == ID_VALIDATED) bfs_put("read/write\n");
+    else bfs_put("not mounted\n");
+}
+
+/* Explains why a drive holds no mounted BFS volume. */
+static int info_refusal(struct MsgPort *port, const char *drive, int packet_ok)
+{
+    char message[BFS_FORMAT_ERROR_MAX] = {0};
+
+    if (!packet_ok) {
+        PrintFault(IoErr(), DOS_CSTR("bfs info"));
+        return 20;
+    }
+    bfs_put(drive);
+    bfs_put(" holds no mounted BFS volume.\n");
+    if (DoPkt(port, BFS_ACTION_FORMAT_ERROR, BFS_CLI_PTR(message), sizeof(message),
+              0, 0, 0)) {
+        message[sizeof(message) - 1] = 0;
+        bfs_put(message);
+        bfs_put("\n");
+    }
+    return 20;
+}
+
 int bfs_info_command(const char *drive)
 {
     struct MsgPort *port = DeviceProc(DOS_CSTR(drive));
+    struct InfoData *info;
+    char name[32];
+    int packet_ok;
+    LONG commit;
 
     if (!port) {
         bfs_put("Cannot find handler for ");
@@ -83,10 +114,37 @@ int bfs_info_command(const char *drive)
         bfs_put("\n");
         return 20;
     }
-    bfs_put(VSTRING "\n");
-    bfs_put("Drive: ");
+    info = (struct InfoData *)AllocVec(sizeof(*info), MEMF_PUBLIC | MEMF_CLEAR);
+    if (!info) {
+        PrintFault(ERROR_NO_FREE_STORE, DOS_CSTR("bfs info"));
+        return 20;
+    }
+    if (!bfs_mounted_bfs(port, info, &packet_ok)) {
+        FreeVec(info);
+        return info_refusal(port, drive, packet_ok);
+    }
+    bfs_volume_name(info, name, (int)sizeof(name));
+    bfs_put(VSTRING "\nDrive:      ");
     bfs_put(drive);
-    bfs_put("\n");
+    bfs_put("\nVolume:     ");
+    bfs_put(name);
+    bfs_put("\nState:      ");
+    put_state(info->id_DiskState);
+    bfs_put("Block size: ");
+    bfs_putnum(info->id_BytesPerBlock);
+    bfs_put("\nBlocks:     ");
+    bfs_putnum(info->id_NumBlocks);
+    bfs_put(" total, ");
+    bfs_putnum(info->id_NumBlocksUsed);
+    bfs_put(" used, ");
+    bfs_putnum(info->id_NumBlocks - info->id_NumBlocksUsed);
+    bfs_put(" free\n");
+    FreeVec(info);
+    commit = DoPkt(port, BFS_ACTION_COMMIT_MODE, BFS_COMMIT_MODE_QUERY, 0, 0, 0, 0);
+    if (commit == BFS_COMMIT_MODE_SYNC || commit == BFS_COMMIT_MODE_DELAYED) {
+        bfs_put("Commit:     ");
+        bfs_put(commit == BFS_COMMIT_MODE_SYNC ? "SYNC\n" : "DELAYED\n");
+    }
     return 0;
 }
 
@@ -109,7 +167,7 @@ int main(void)
     if (!rdargs) {
         usage();
         process->pr_WindowPtr = old_window;
-        return 5;
+        return 10;
     }
 
     command = (const char *)arguments[0];
@@ -118,11 +176,11 @@ int main(void)
     third = (const char *)arguments[3];
     fourth = (const char *)arguments[4];
     if (bfs_equal_nocase(command, "format")) {
-        if (!first || !second || third || fourth) {
+        if (!first || !second || fourth || (third && !bfs_equal_nocase(third, "force"))) {
             usage();
             result = 10;
         } else {
-            result = bfs_format_command(first, second);
+            result = bfs_format_command(first, second, third != NULL);
         }
     } else if (bfs_equal_nocase(command, "snapshot")) {
         if (!first || !second) {
