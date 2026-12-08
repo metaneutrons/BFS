@@ -261,7 +261,8 @@ build/host/bfs info work.bfs
 ```
 
 `format` and every write-capable administration operation accept only regular
-image files. `check` opens the image read-only; `--repair` can reclaim only
+image files. `format` refuses an image that already holds a BFS volume unless
+`--force` is given, and never replaces a volume of a newer BFS format. `check` opens the image read-only; `--repair` can reclaim only
 unreachable blocks after a structurally clean scan. It does not attempt a
 general corruption repair.
 

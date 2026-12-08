@@ -66,8 +66,10 @@ remount attempts, maps them to `ERROR_NOT_IMPLEMENTED`, and refuses ordinary
 file operations on that medium. It refuses `ACTION_FORMAT` unless the medium
 carries only older BFS formats (see below). `bfs check`, including `--repair`,
 reports the incompatibility without modifying the image. The explicit
-low-level format API and the host `bfs format IMAGE` command remain
-destructive initialization paths, not migration or recovery paths.
+low-level format API remains a destructive initialization path, not a migration
+or recovery path. The host `bfs format IMAGE` command probes the image first: it
+replaces a current or older BFS volume only with `--force` and never replaces a
+newer format.
 
 The diagnosis names the detected version and the version supported by this
 driver. Older versions, newer versions and unknown option bits have distinct
