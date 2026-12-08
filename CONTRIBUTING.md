@@ -52,6 +52,10 @@ deviations:
 - `tools/codacy-new-issues.py` ignores `cppcheck_missingInclude`, `cppcheck_missingIncludeSystem`
   and `shellcheck_SC1091`, because only the changed files are exported and an include or sourced
   script outside them is missing locally.
+- It compares file-level Lizard findings (`Lizard_file-…`) without the numbers in their message.
+  The message states the file's current size, so every edit of a file above the threshold would
+  otherwise count as new; Codacy keeps it as the same issue (#127 grew `src/core/dir.c` without a
+  new finding). A function-level finding whose value changes still counts as new.
 
 After a pattern change on Codacy, refresh the file with the same command, `--dry-run` and the
 deviations above. Codacy's public pull request issue list
