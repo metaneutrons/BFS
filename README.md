@@ -6,7 +6,7 @@
 > **⚠️ WARNING: Experimental software.** BFS has not yet been battle-tested.
 > Always keep backups of your data and use at your own risk.
 
-> **Release status:** v0.3.0 passes the host, Linux FUSE and AROS/FS-UAE
+> **Release status:** v0.4.0 passes the host, Linux FUSE and AROS/FS-UAE
 > integration gates and ships handler builds for 68020, 68030, 68040, 68060 and
 > 68080. It writes on-disk format v3, which v0.1 drivers cannot read. Native
 > AROS x86_64 is not part of CI, and physical Apollo 68080 hardware and AMMX are
@@ -64,35 +64,35 @@ it is slower.
 
 | Workload | BFS time / PFS3 time |
 | --- | ---: |
-| Lock 40 files, 10 passes | 0.89 |
+| Lock 40 files, 10 passes | 0.86 |
 | Sequential write, 8 MiB | 0.71 |
 | Sequential read, 8 MiB | 1.01 |
-| Read the appended files, 1,280 KiB | 1.05 |
-| Read 40 small files | 1.26 |
-| Create 40 small files | 1.78 |
-| Delete 40 small files | 1.72 |
-| Append 4 KiB × 256 | 1.59 |
-| Append 1 KiB × 256 | 1.83 |
-| ExNext, 400 entries, 10 passes | 1.52 |
-| ExNext, 1,000 entries, first pass | 2.07 |
-| ExNext, 1,000 entries, 10 passes | 1.56 |
-| ExAll, 400 entries, 10 passes | 3.55 |
-| ExAll, 1,000 entries, first pass | 6.24 |
-| ExAll, 1,000 entries, 10 passes | 3.93 |
+| Read the appended files, 1,280 KiB | 1.09 |
+| Read 40 small files | 0.96 |
+| Create 40 small files | 1.34 |
+| Delete 40 small files | 1.22 |
+| Append 4 KiB × 256 | 1.10 |
+| Append 1 KiB × 256 | 1.10 |
+| ExNext, 400 entries, 10 passes | 1.54 |
+| ExNext, 1,000 entries, first pass | 2.29 |
+| ExNext, 1,000 entries, 10 passes | 1.55 |
+| ExAll, 400 entries, 10 passes | 3.53 |
+| ExAll, 1,000 entries, first pass | 6.04 |
+| ExAll, 1,000 entries, 10 passes | 3.63 |
 
-BFS is faster than PFS3 for lookups and sequential writes and close to it for
-large reads. Small files, appends and above all directory listings take
-longer; ExAll is the largest gap.
+BFS is faster than PFS3 for lookups, sequential writes and small reads and
+close to it for large reads and appends. Small-file creation and deletion and
+above all directory listings take longer; ExAll is the largest gap.
 
-The figures are medians of eight emulator starts with alternating order
-(BFS first, then PFS3 first), measured on 12 October 2026 with the 68040
-release build (`-O2 -m68040`) of v0.3.0 and Buffers = 30 for BFS. Single
-starts spread widely on the virtual host that runs the emulator, so only the
-medians are meaningful. Compared with the pre-release build `b0e062c`,
-v0.3.0 needs 16–18 % less time for repeated ExNext listings of 400 and 1,000
-entries; the other workloads are unchanged within that spread. Method,
-identities and all phases are in the
-[measurement report](docs/qualification/bfs-v0.3.0-performance-2026-10-12.md).
+The figures are medians of 16 emulator starts with alternating order
+(BFS first, then PFS3 first), measured on 8 December 2026 on a physical
+Mac mini with the 68040 release build (`-O2 -m68040`) of v0.4.0 and
+Buffers = 30 for BFS. Compared with v0.3.0 in the same series, v0.4.0 needs
+26–43 % less time for appends and small-file creation and deletion, 21 % less
+for reading small files and 6 % less for repeated ExNext listings; lookups,
+large transfers and ExAll are unchanged. Method, identities and all phases
+are in the
+[measurement report](docs/qualification/bfs-v0.4.0-performance-2026-12-08.md).
 
 ## Architecture
 
