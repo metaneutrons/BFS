@@ -108,8 +108,8 @@ Amiga `bfs format` does not expose arbitrary format-option flags.
 
 The normative v3 byte layout is documented in [the on-disk format specification](docs/on-disk-format.md).
 Format v3 replaced v2 and cannot read v2 volumes: copy their data with a v0.1
-driver, then format the volume with `bfs format`, which replaces an older BFS
-format (see [format compatibility](docs/format-compatibility.md#replacing-an-older-format)).
+driver, then format the volume with `bfs format DRIVE: NAME FORCE`, which
+replaces an older BFS format only with `FORCE` (see [format compatibility](docs/format-compatibility.md#replacing-an-older-format)).
 v3 has been frozen since v0.2.0; a later on-disk change raises the format
 version (see [format versions and releases](docs/format-compatibility.md#format-versions-and-releases)).
 

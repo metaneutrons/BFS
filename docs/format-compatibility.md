@@ -85,7 +85,7 @@ before attempting a format. See [packet contracts](amiga-packets.md).
 
 Volumes formatted with on-disk format v2 are readable by v0.1 drivers only. To
 move such a volume to v3, copy its data with a v0.1 driver, install this
-driver, and format the volume.
+driver, and format the volume with `bfs format DRIVE: NAME FORCE`.
 
 Formatting is possible on the Amiga because the handler accepts
 `ACTION_FORMAT` on a medium that holds only older BFS formats: at least one
