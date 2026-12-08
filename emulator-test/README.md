@@ -249,15 +249,32 @@ phases. Schema 3 adds, after the deletes, a file grown to 1 MiB in 4 KiB
 writes, one grown to 256 KiB in 1 KiB writes, and a checked read of both in
 64 KiB reads, as copy tools with small buffers and log writers produce them.
 These phases come last, so the earlier ones run on the same volume state as
-before. The verifier still accepts schema 1 and 2 outputs. The deep profile
+before. Schema 4 then times listings at three directory sizes: 40, 400 and
+1000 files, each listed with ExNext and with ExAll, once as a first pass
+(`..._FIRST_PASS`) and ten times in a row (`..._REPEAT10_TOTAL`). The fixture
+directories are created and flushed outside every timer, before the first
+listing. The verifier still accepts schema 1, 2 and 3 outputs. The deep profile
 keeps its phases and neither lists nor appends.
+
+The read phases (`SMALL_READ_40`, `SEQ_READ_8M`, `APPEND_READ_1280K`) compare
+every byte read inside the timed region. That check costs the same CPU time
+on both filesystems, so it pulls the BFS/PFS3 ratio of a read phase towards 1
+and shows a handler change there as a smaller percentage than it is. The
+second filesystem of a run starts right after the first without a settle
+step, so deferred work of the first one can still run while the second one is
+timed; the alternating order of `bench-series.sh` balances that only when both
+orders have the same number of valid runs.
 
 To compare several handlers, `emulator-test/bench-series.sh LABEL COUNT MODE
 NAME=HANDLER...` runs COUNT fresh runs of each handler in turn, starting with
 BFS in odd runs and with PFS3 in even runs, and keeps each run below
 `build/benchmark/LABEL-NAME-I-ORDER`. `tools/bench-summary.py LABEL-NAME...`
-then prints per phase the means, their variation, the ratio of means, the
-per-run ratio range and median, and how many runs exceed five times PFS3.
+counts only runs of exactly that name that `verify-bench-results.sh` accepts,
+lists the rejected ones, and gives the valid runs per order. It then prints per
+phase the means, their variation, the ratio of means, the per-run ratio range
+and median, and how many runs exceed five times PFS3. The series reads the
+handler, guest and formatter at every start; do not rebuild them while it
+runs.
 
 ### Relative comparison of five filesystems
 
@@ -309,7 +326,7 @@ inside the timed region. Each filesystem then pays for its own commit within
 the phase that caused it; PFS3, which commits from a timer, otherwise defers
 that work past the measurement or into a later phase. The outputs are
 `bfs.durable.tsv` and `pfs3.durable.tsv` with the schema header
-`FS_DURABLE_COMPARE 3`; validate them with
+`FS_DURABLE_COMPARE 4`; validate them with
 `emulator-test/verify-bench-results.sh "$BFS_BENCH_RUN_DIR" durable-compare`.
 
 For a deterministic, emulator-free view of where the core spends its work, run
