@@ -83,6 +83,30 @@ class PrePushInputTests(unittest.TestCase):
     def test_malformed_lines_are_ignored(self):
         self.assertEqual([], CHECK.pushed_commits("garbage\n\n"))
 
+    def test_empty_input_is_an_error(self):
+        """Counter-probe: a hook runner that drops stdin must not pass the check."""
+        with self.assertRaises(CHECK.CheckError):
+            CHECK.pushed_commits("")
+
+
+class ConfigurationTests(unittest.TestCase):
+    def write(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_base_configuration_wins_over_a_relaxed_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            self.write(work / "base" / CHECK.CONFIG, "strict")
+            self.write(work / "head" / CHECK.CONFIG, "relaxed")
+            self.assertEqual(work / "base" / CHECK.CONFIG, CHECK.select_config(work))
+
+    def test_branch_without_base_configuration_uses_the_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            self.write(work / "head" / CHECK.CONFIG, "new")
+            self.assertEqual(work / "head" / CHECK.CONFIG, CHECK.select_config(work))
+
 
 class ExportTests(unittest.TestCase):
     def test_hook_environment_cannot_reach_the_real_repository(self):
@@ -113,6 +137,33 @@ class ExportTests(unittest.TestCase):
             CHECK.export_tree("HEAD", target, ["Makefile", "missing-file"])
             names = sorted(p.name for p in target.iterdir() if p.name != ".git")
             self.assertEqual(["Makefile"], names)
+
+
+class UnusualNameTests(unittest.TestCase):
+    NAMES = ["with space.py", "umlaut-\u00e4.py"]
+
+    def test_changed_paths_and_export_keep_names_exactly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            git_in(None, "init", "--quiet", str(repo))
+            commit = ["-c", "user.name=probe", "-c", "user.email=probe@example.invalid",
+                      "commit", "--quiet", "-m"]
+            (repo / "old name.py").write_text("x = 1\n", encoding="utf-8")
+            git_in(repo, "add", "-A")
+            git_in(repo, *commit, "base")
+            git_in(repo, "mv", "old name.py", "new name.py")
+            for name in self.NAMES:
+                (repo / name).write_text("y = 2\n", encoding="utf-8")
+            git_in(repo, "add", "-A")
+            git_in(repo, *commit, "head")
+            with mock.patch.object(CHECK, "ROOT", repo):
+                pairs = CHECK.changed_paths("HEAD~1", "HEAD")
+                target = Path(tmp) / "export"
+                CHECK.export_tree("HEAD", target, [new for _, new in pairs])
+            expected = [("old name.py", "new name.py")] + [(None, name) for name in self.NAMES]
+            self.assertCountEqual(expected, pairs)
+            exported = sorted(p.name for p in target.iterdir() if p.name != ".git")
+            self.assertEqual(sorted(["new name.py", *self.NAMES]), exported)
 
 
 if __name__ == "__main__":

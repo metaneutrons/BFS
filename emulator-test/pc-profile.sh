@@ -4,6 +4,10 @@
 # The RDB loader takes no symbol hunks, so HANDLER is the stripped build;
 # BFS_PC_SYMBOLS names the symbol source for the report: the link map that
 # emulator-test/pc-profile-build.sh writes, or an unstripped build of the same code.
+# Without BFS_PC_SYMBOLS the script uses HANDLER.map when it exists and stops
+# otherwise, since a stripped handler has no symbols to report.
+# The script fails when the guest run does not complete, when a workload
+# reports FAIL, or when a profile file is missing.
 # Builds the benchmark image, replaces its Startup-Sequence by fs-pc-profile
 # runs on DH1: (BFS) and DH2: (PFS3), boots it, and writes one report per
 # workload and filesystem with tools/pc-profile-report.py. Diagnostic only.
@@ -21,6 +25,14 @@ for workload in "$@"; do
         { printf 'ERROR: unknown workload %s\n' "$workload" >&2; exit 2; }
 done
 [[ ! -e "$run_dir" ]] || { printf 'ERROR: %s exists\n' "$run_dir" >&2; exit 2; }
+symbols=${BFS_PC_SYMBOLS:-}
+if [[ -z "$symbols" && -f "$handler.map" ]]; then symbols=$handler.map; fi
+[[ -n "$symbols" && -f "$symbols" ]] || {
+    printf 'ERROR: set BFS_PC_SYMBOLS to the link map or an unstripped handler\n' >&2
+    exit 2
+}
+tool=m68k-amigaos-nm
+if [[ "$symbols" == *.map ]]; then tool=m68k-amigaos-objdump; fi
 mkdir -p "$run_dir"
 run_dir=$(cd "$run_dir" && pwd)
 
@@ -55,15 +67,25 @@ fi
 rm -f "$run_dir"/bench-*.hdf
 
 results="$run_dir/system/Results"
-cat "$results/pc-profile.log"
-command -v m68k-amigaos-nm >/dev/null || { printf 'No m68k-amigaos-nm: run tools/pc-profile-report.py elsewhere\n'; exit 0; }
+cat "$results/pc-profile.log" 2>/dev/null || true
+status=0
+[[ -f "$results/complete.txt" ]] ||
+    { printf 'ERROR: the guest run did not complete; see %s/run.log\n' "$run_dir" >&2; status=1; }
+if grep -q ': FAIL' "$results/pc-profile.log" 2>/dev/null; then
+    printf 'ERROR: a workload failed; its profile is not reported\n' >&2
+    status=1
+fi
+command -v "$tool" >/dev/null || { printf 'No %s: run tools/pc-profile-report.py elsewhere\n' "$tool"; exit "$status"; }
 for workload in "$@"; do
     for fs in bfs pfs3; do
-        [[ -f "$results/$fs-$workload.bin" ]] || { printf 'MISSING %s-%s\n' "$fs" "$workload"; continue; }
-        symbols=${BFS_PC_SYMBOLS:-$handler}
-        if [[ $fs == pfs3 ]]; then symbols=-; fi
-        python3 "$project_dir/tools/pc-profile-report.py" "$symbols" \
+        [[ -f "$results/$fs-$workload.bin" ]] || { printf 'MISSING %s-%s\n' "$fs" "$workload"; status=1; continue; }
+        drive=DH1:
+        source=$symbols
+        if [[ $fs == pfs3 ]]; then drive=DH2: source=-; fi
+        grep -q "fs-pc-profile $drive $workload: PASS" "$results/pc-profile.log" || continue
+        python3 "$project_dir/tools/pc-profile-report.py" "$source" \
             "$results/$fs-$workload.bin" 60 >"$run_dir/$fs-$workload.report"
     done
 done
 printf 'Reports in %s\n' "$run_dir"
+exit "$status"

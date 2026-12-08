@@ -5,6 +5,8 @@
 #define BFS_COMMAND_H
 
 #include <exec/types.h>
+#include <dos/dos.h>
+#include <exec/ports.h>
 
 #include "dos_string.h"
 
@@ -33,8 +35,13 @@ int bfs_equal_nocase(const char *left, const char *right);
 int bfs_build_name_bstr(UBYTE *destination, const char *name);
 UBYTE *bfs_bstr_bytes(bfs_bstr_t *bstr);
 int bfs_contains_slash(const char *text);
+/* Fills info with ACTION_DISK_INFO. Returns 1 when the drive holds a mounted
+ * BFS volume, 0 otherwise; *packet_ok tells whether the packet succeeded. */
+int bfs_mounted_bfs(struct MsgPort *port, struct InfoData *info, int *packet_ok);
+/* Copies the volume name of info into name (at least 32 bytes). */
+void bfs_volume_name(const struct InfoData *info, char *name, int capacity);
 
-int bfs_format_command(const char *drive, const char *name);
+int bfs_format_command(const char *drive, const char *name, int force);
 int bfs_snapshot_command(const char *operation, const char *drive,
                          const char *name, const char *option);
 int bfs_check_command(const char *drive);

@@ -108,8 +108,8 @@ Amiga `bfs format` does not expose arbitrary format-option flags.
 
 The normative v3 byte layout is documented in [the on-disk format specification](docs/on-disk-format.md).
 Format v3 replaced v2 and cannot read v2 volumes: copy their data with a v0.1
-driver, then format the volume with `bfs format`, which replaces an older BFS
-format (see [format compatibility](docs/format-compatibility.md#replacing-an-older-format)).
+driver, then format the volume with `bfs format DRIVE: NAME FORCE`, which
+replaces an older BFS format only with `FORCE` (see [format compatibility](docs/format-compatibility.md#replacing-an-older-format)).
 v3 has been frozen since v0.2.0; a later on-disk change raises the format
 version (see [format versions and releases](docs/format-compatibility.md#format-versions-and-releases)).
 
@@ -208,6 +208,11 @@ bfs check Work:
 bfs info Work:
 ```
 
+`format` replaces a mounted BFS volume, or a volume of an older BFS format,
+only when `FORCE` follows the name (`bfs format Work: Work FORCE`). `info`
+shows volume name, state, block size, used and free blocks and the commit
+policy, and fails on a drive that holds no mounted BFS volume.
+
 `dir` and `inspect` show the snapshot root. `mount` exposes that same immutable
 root as a separate read-only DOS volume; it never follows later live-root
 updates. Mounted snapshots cannot be mutated or deleted until `unmount` has
@@ -256,7 +261,8 @@ build/host/bfs info work.bfs
 ```
 
 `format` and every write-capable administration operation accept only regular
-image files. `check` opens the image read-only; `--repair` can reclaim only
+image files. `format` refuses an image that already holds a BFS volume unless
+`--force` is given, and never replaces a volume of a newer BFS format. `check` opens the image read-only; `--repair` can reclaim only
 unreachable blocks after a structurally clean scan. It does not attempt a
 general corruption repair.
 
