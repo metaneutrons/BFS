@@ -24,6 +24,7 @@ import collections
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import subprocess  # nosec B404 - runs git and the pinned Codacy CLI only
 import sys
@@ -35,6 +36,8 @@ CLI = ROOT / "tools" / "codacy" / "node_modules" / ".bin" / "codacy-analysis"
 CONFIG = Path(".codacy") / "codacy.config.json"
 SETTINGS = [str(CONFIG), ".codacy.yml"]
 ZERO_SHA = "0" * 40
+# File-level metric findings whose message carries the measured value.
+FILE_METRIC_PREFIX = "Lizard_file-"
 # Only the changed files are exported, so an include or a sourced script
 # outside them is missing locally while Codacy sees the whole tree.
 EXPORT_ARTIFACTS = frozenset({
@@ -158,14 +161,20 @@ def provision(files: list[str]) -> None:
 
 
 def issue_key(issue: dict, rename: dict[str, str]) -> tuple[str, str, str, str]:
-    """Identify a finding independently of its line number."""
+    """Identify a finding independently of its line number.
+
+    A file-level Lizard finding states the file's current size ("File has 988
+    lines of code"), so every edit of a large file would change its message.
+    Codacy keeps it as the same issue (PR #127 grew such a file without a new
+    finding), so its numbers are dropped from the key. Crossing into a higher
+    band is a different pattern and still counts as new.
+    """
     path = issue.get("filePath", "")
-    return (
-        issue.get("toolId", ""),
-        issue.get("patternId", ""),
-        rename.get(path, path),
-        " ".join(str(issue.get("message", "")).split()),
-    )
+    pattern = issue.get("patternId", "")
+    message = " ".join(str(issue.get("message", "")).split())
+    if pattern.startswith(FILE_METRIC_PREFIX):
+        message = re.sub(r"\d+", "#", message)
+    return (issue.get("toolId", ""), pattern, rename.get(path, path), message)
 
 
 def new_issues(base: list[dict], head: list[dict], rename: dict[str, str]) -> list[dict]:

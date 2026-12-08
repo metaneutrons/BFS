@@ -47,6 +47,21 @@ class NewIssueTests(unittest.TestCase):
         head = [finding("a.c", 1, "Lizard_nloc-medium", "f has 60 NLOC")]
         self.assertEqual(head, CHECK.new_issues(base, head, {}))
 
+    def test_changed_file_size_is_not_new(self):
+        message = "File has {} lines of code (threshold: 500)"
+        base = [finding("a.c", 1, "Lizard_file-nloc-medium", message.format(977))]
+        head = [finding("a.c", 1, "Lizard_file-nloc-medium", message.format(988))]
+        self.assertEqual([], CHECK.new_issues(base, head, {}))
+
+    def test_file_size_crossing_into_a_higher_band_is_new(self):
+        base = [finding("a.c", 1, "Lizard_file-nloc-medium", "File has 990 lines of code")]
+        head = [finding("a.c", 1, "Lizard_file-nloc-critical", "File has 1010 lines of code")]
+        self.assertEqual(head, CHECK.new_issues(base, head, {}))
+
+    def test_file_size_finding_in_a_new_file_is_new(self):
+        head = [finding("b.c", 1, "Lizard_file-nloc-medium", "File has 600 lines of code")]
+        self.assertEqual(head, CHECK.new_issues([], head, {}))
+
     def test_missing_file_findings_of_the_partial_export_are_ignored(self):
         head = [finding("run.sh", 4, "shellcheck_SC1091", "Not following: lib.sh"),
                 finding("a.c", 2, "cppcheck_missingInclude", "Include file not found")]
