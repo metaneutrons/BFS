@@ -18,7 +18,7 @@ static void usage(void)
 {
     fprintf(stderr,
             "Usage:\n"
-            "  bfs format IMAGE --label LABEL [--block-size BYTES]\n"
+            "  bfs format IMAGE --label LABEL [--block-size BYTES] [--force]\n"
             "  bfs check IMAGE [--repair]\n"
             "  bfs snapshot create IMAGE NAME\n"
             "  bfs snapshot delete IMAGE NAME\n"
@@ -33,43 +33,34 @@ static void report_open_error(const char *image, bfs_err_t error, const char *di
     if (error == BFS_ERR_UNSUPPORTED && diagnostic[0])
         fprintf(stderr, "%s\n", diagnostic);
     else
-        fprintf(stderr, "Cannot open %s (BFS error %d)\n", image, error);
+        bfs_host_report("Cannot open", image, error);
 }
 
 static int format_command(int argc, char **argv)
 {
     const char *image;
     const char *label = NULL;
-    const char *block_size = "4096";
-    bool block_size_seen = false;
-    uint32_t block_size_value;
+    const char *block_size = NULL;
+    bool force = false;
 
     if (argc < 5) {
         usage();
         return 2;
     }
     image = argv[2];
-    for (int index = 3; index < argc; index += 2) {
-        if (index + 1 >= argc ||
-            (strcmp(argv[index], "--label") != 0 &&
-             strcmp(argv[index], "--block-size") != 0)) {
+    for (int index = 3; index < argc; index++) {
+        const char **value = NULL;
+        if (strcmp(argv[index], "--force") == 0 && !force) {
+            force = true;
+            continue;
+        }
+        if (strcmp(argv[index], "--label") == 0) value = &label;
+        else if (strcmp(argv[index], "--block-size") == 0) value = &block_size;
+        if (!value || *value || index + 1 >= argc) {
             usage();
             return 2;
         }
-        if (strcmp(argv[index], "--label") == 0) {
-            if (label) {
-                usage();
-                return 2;
-            }
-            label = argv[index + 1];
-        } else {
-            if (block_size_seen) {
-                usage();
-                return 2;
-            }
-            block_size = argv[index + 1];
-            block_size_seen = true;
-        }
+        *value = argv[++index];
     }
     if (!label || !*label) {
         usage();
@@ -77,13 +68,14 @@ static int format_command(int argc, char **argv)
     }
     char *end = NULL;
     errno = 0;
-    unsigned long parsed = strtoul(block_size, &end, 10);
-    if (errno != 0 || !end || *end != '\0' || parsed > UINT32_MAX) {
-        fprintf(stderr, "Invalid block size: %s\n", block_size);
+    unsigned long parsed = strtoul(block_size ? block_size : "4096", &end, 10);
+    if (errno != 0 || !end || *end != '\0' || parsed > UINT32_MAX ||
+        !bfs_block_size_valid((uint32_t)parsed)) {
+        fprintf(stderr, "Invalid block size: %s (use a power of two from %u to %u)\n",
+                block_size ? block_size : "4096", BFS_MIN_BLOCK_SIZE, BFS_MAX_BLOCK_SIZE);
         return 2;
     }
-    block_size_value = (uint32_t)parsed;
-    return bfs_host_format_image(image, block_size_value, label);
+    return bfs_host_format_image(image, (uint32_t)parsed, label, force);
 }
 
 static int check_command(int argc, char **argv)
@@ -110,40 +102,63 @@ static bool print_snapshot(uint32_t id, const bfs_snapshot_record_t *record, voi
     return true;
 }
 
+/* Runs one parsed snapshot operation on a mounted filesystem. */
+static bfs_err_t run_snapshot_operation(bfs_fs_t *fs, const char *operation, const char *name)
+{
+    bfs_err_t error;
+
+    if (strcmp(operation, "create") == 0) {
+        error = bfs_snapshot_create(fs, name);
+    } else if (strcmp(operation, "delete") == 0) {
+        uint32_t id;
+        error = bfs_snapshot_find_by_name(fs, name, &id, NULL);
+        if (error == BFS_OK) error = bfs_snapshot_delete(fs, id);
+    } else {
+        snapshot_list_t list = {0};
+        error = bfs_snapshot_list(fs, print_snapshot, &list);
+        if (error == BFS_OK && list.count == 0) printf("No snapshots.\n");
+    }
+    if (error == BFS_ERR_INVAL && name)
+        fputs("Snapshot names must have 1 to 31 characters and no '/'\n", stderr);
+    else if (error != BFS_OK)
+        bfs_host_report("Cannot run snapshot", operation, error);
+    return error;
+}
+
+/* Accepts "list IMAGE", "create IMAGE NAME" and "delete IMAGE NAME". */
+static bool parse_snapshot_arguments(int argc, char **argv, const char **name,
+                                     bool *writable)
+{
+    if (argc == 4 && strcmp(argv[2], "list") == 0) {
+        *writable = false;
+        return true;
+    }
+    if (argc == 5 && argv[4][0] &&
+        (strcmp(argv[2], "create") == 0 || strcmp(argv[2], "delete") == 0)) {
+        *name = argv[4];
+        *writable = true;
+        return true;
+    }
+    return false;
+}
+
 static int snapshot_command(int argc, char **argv)
 {
     const char *operation;
     const char *image;
     const char *name = NULL;
-    bool writable;
+    bool writable = false;
     bfs_err_t open_error, error;
     char diagnostic[BFS_FORMAT_ERROR_MAX] = {0};
     bfs_bio_t *bio;
     bfs_fs_t fs;
 
-    if (argc < 4) {
+    if (!parse_snapshot_arguments(argc, argv, &name, &writable)) {
         usage();
         return 2;
     }
     operation = argv[2];
     image = argv[3];
-    if (strcmp(operation, "list") == 0) {
-        if (argc != 4) {
-            usage();
-            return 2;
-        }
-        writable = false;
-    } else if (strcmp(operation, "create") == 0 || strcmp(operation, "delete") == 0) {
-        if (argc != 5 || !argv[4][0]) {
-            usage();
-            return 2;
-        }
-        name = argv[4];
-        writable = true;
-    } else {
-        usage();
-        return 2;
-    }
 
     bio = bfs_host_open_bfs_image(image, writable, &open_error, diagnostic);
     if (!bio) {
@@ -152,25 +167,13 @@ static int snapshot_command(int argc, char **argv)
     }
     error = writable ? bfs_fs_mount(&fs, bio) : bfs_fs_mount_readonly(&fs, bio);
     if (error != BFS_OK) {
-        fprintf(stderr, "Cannot mount %s (BFS error %d)\n", image, error);
+        bfs_host_report("Cannot mount", image, error);
         bfs_bio_close(bio);
         return 1;
     }
 
-    if (strcmp(operation, "create") == 0)
-        error = bfs_snapshot_create(&fs, name);
-    else if (strcmp(operation, "delete") == 0) {
-        uint32_t id;
-        error = bfs_snapshot_find_by_name(&fs, name, &id, NULL);
-        if (error == BFS_OK) error = bfs_snapshot_delete(&fs, id);
-    }
-    else {
-        snapshot_list_t list = {0};
-        error = bfs_snapshot_list(&fs, print_snapshot, &list);
-        if (error == BFS_OK && list.count == 0) printf("No snapshots.\n");
-    }
+    error = run_snapshot_operation(&fs, operation, name);
     if (error != BFS_OK) {
-        fprintf(stderr, "Snapshot %s failed (BFS error %d)\n", operation, error);
         bfs_fs_abandon(&fs);
         bfs_bio_close(bio);
         return 1;
@@ -178,7 +181,7 @@ static int snapshot_command(int argc, char **argv)
     error = bfs_fs_unmount(&fs);
     bfs_bio_close(bio);
     if (error != BFS_OK) {
-        fprintf(stderr, "Cannot close %s cleanly (BFS error %d)\n", image, error);
+        bfs_host_report("Cannot cleanly close", image, error);
         return 1;
     }
     return 0;
@@ -208,7 +211,7 @@ static int info_command(int argc, char **argv)
     }
     bfs_bio_close(bio);
     if (error != BFS_OK) {
-        fprintf(stderr, "Cannot inspect %s (BFS error %d)\n", argv[2], error);
+        bfs_host_report("Cannot inspect", argv[2], error);
         return 1;
     }
     return 0;
@@ -224,7 +227,7 @@ static int mount_command(int argc, char **argv)
         usage();
         return 2;
     }
-    fprintf(stderr, "bfs mount requires a Linux build with libfuse3 development files\n");
+    fputs("bfs mount requires a Linux build with libfuse3 development files\n", stderr);
     return 1;
 #endif
 }

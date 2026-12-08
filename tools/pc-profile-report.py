@@ -35,6 +35,9 @@ def symbols(handler):
         if len(parts) == 3 and parts[1] in "tT":
             table.append((int(parts[0], 16), parts[2].lstrip("_")))
     table.sort()
+    if not table:
+        sys.exit(f"{handler} has no code symbols; it is stripped. Use the link map "
+                 "from emulator-test/pc-profile-build.sh or an unstripped build.")
     return table
 
 
@@ -120,6 +123,9 @@ def map_symbols(map_path):
     return table
 
 
+MAX_SAMPLES = 256 * 1024  # buffer of tools/fs-pc-profile.c
+
+
 def load(path):
     with open(path, "rb") as stream:
         data = stream.read()
@@ -166,8 +172,12 @@ def main():
         counts[name] += 1
     total = len(pcs)
     print(f"workload {workload}: {total} samples in the handler task, "
-          f"{interrupts} interrupts, timer {ticks} E-clock ticks, "
+          f"{interrupts} interrupts in sampled windows, timer {ticks} E-clock ticks, "
           f"{len(segs)} segments")
+    if not segs:
+        print("WARNING: no handler segments recorded; no sample counts as handler code")
+    if total >= MAX_SAMPLES:
+        print("WARNING: the sample buffer filled; later windows were not sampled")
     in_handler = sum(n for name, n in counts.items() if name not in ("ROM", "other RAM"))
     print(f"handler code {100 * in_handler / max(total, 1):.1f} %, "
           f"ROM {100 * counts['ROM'] / max(total, 1):.1f} %, "
