@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.4.0](https://github.com/metaneutrons/BFS/compare/v0.3.0...v0.4.0) (2026-12-08)
+
+
+### Features
+
+* **amiga:** event trace, host classifier and CI scenarios for the ExAll hit-rate measurement ([#117](https://github.com/metaneutrons/BFS/issues/117)) ([aabb221](https://github.com/metaneutrons/BFS/commit/aabb221271fb09aba85ad8acc94f7227c9dbb6d0))
+* **tools:** require --force before the host command replaces a BFS volume ([#141](https://github.com/metaneutrons/BFS/issues/141)) ([e2fbb11](https://github.com/metaneutrons/BFS/commit/e2fbb1127875186a7a2fe9ea2146c7da6179ebfb))
+* **tools:** show volume details in Amiga bfs info and require FORCE to reformat ([#142](https://github.com/metaneutrons/BFS/issues/142)) ([5440706](https://github.com/metaneutrons/BFS/commit/54407062a999eb3028e7f998dda91b5b083992b9))
+
+
+### Bug Fixes
+
+* **amiga:** cast the timer device name so the perf-probe handlers build ([#121](https://github.com/metaneutrons/BFS/issues/121)) ([98b6b46](https://github.com/metaneutrons/BFS/commit/98b6b466b98c02d75317a00ebde62aec37e52469))
+* **aros:** follow the vanilla dos64.library conventions for 64-bit packets ([#131](https://github.com/metaneutrons/BFS/issues/131)) ([a5978f0](https://github.com/metaneutrons/BFS/commit/a5978f0d5de7a4b3ef2797473275711a959ea1e5))
+* **bench:** count only verified runs of exactly the named series ([#143](https://github.com/metaneutrons/BFS/issues/143)) ([d390d59](https://github.com/metaneutrons/BFS/commit/d390d599455cda8b01ff17798b086c91ba8443e9))
+* **codacy:** close gaps that let the local pre-push check pass too easily ([#145](https://github.com/metaneutrons/BFS/issues/145)) ([be49757](https://github.com/metaneutrons/BFS/commit/be49757422faef4cb8f91991d615d797a7bbc2b5))
+* **codacy:** keep a file's size finding when only its line count changes ([#139](https://github.com/metaneutrons/BFS/issues/139)) ([1c7a581](https://github.com/metaneutrons/BFS/commit/1c7a5817f6e900998029739d74be72cbd39afd0d))
+* **perf:** make PC profiler runs fail loudly and sample only handler user time ([#144](https://github.com/metaneutrons/BFS/issues/144)) ([71dee13](https://github.com/metaneutrons/BFS/commit/71dee13672a9b598dc0284cf38f4121fb9940217))
+* **perf:** re-arm the PC profiler timer after each interrupt ([#137](https://github.com/metaneutrons/BFS/issues/137)) ([c48de1f](https://github.com/metaneutrons/BFS/commit/c48de1f68f866aeabe426799d860d3192667d0bd))
+
+
+### Performance Improvements
+
+* **alloc:** take data runs for block-by-block appends ([#123](https://github.com/metaneutrons/BFS/issues/123)) ([cd0d214](https://github.com/metaneutrons/BFS/commit/cd0d21427c289c06ae3707ef342c11b489b248ff))
+* **btree:** shift entries in one move and skip zeroing large locals ([#128](https://github.com/metaneutrons/BFS/issues/128)) ([17a622c](https://github.com/metaneutrons/BFS/commit/17a622c17b9a186e826249854392b4c85e3a01f6))
+* **cache:** look up the blocks of a short bulk write ([#134](https://github.com/metaneutrons/BFS/issues/134)) ([9dc904c](https://github.com/metaneutrons/BFS/commit/9dc904c4aaa368582b3792f45ed215eb04bb5207))
+* **core:** keep the inode view in the file handle ([#120](https://github.com/metaneutrons/BFS/issues/120)) ([2a1fa44](https://github.com/metaneutrons/BFS/commit/2a1fa44036b657f5d6923364b116813ca34833f5))
+* **dir:** remove a looked-up entry at its position without a second search ([#127](https://github.com/metaneutrons/BFS/issues/127)) ([0cb4961](https://github.com/metaneutrons/BFS/commit/0cb49614dbe6b1ee73359b360726ee8d393f074d))
+* **dir:** skip the duplicate search of an insert after a lookup miss ([#138](https://github.com/metaneutrons/BFS/issues/138)) ([e8259dc](https://github.com/metaneutrons/BFS/commit/e8259dcadb35708f9199c5e9ff1ed1c0ec43569c))
+* **file:** hold partial blocks of new data in the cache ([#125](https://github.com/metaneutrons/BFS/issues/125)) ([85eeb60](https://github.com/metaneutrons/BFS/commit/85eeb6043fa022e4b1b26ed7ff0b3ecdd3328b65))
+* **file:** write full blocks straight from the caller's buffer ([#122](https://github.com/metaneutrons/BFS/issues/122)) ([99193c2](https://github.com/metaneutrons/BFS/commit/99193c2cc3e6df0519f49d6a061f479414e80c16))
+* **handler:** fill an ExNext FileInfoBlock without clearing or copying twice ([#140](https://github.com/metaneutrons/BFS/issues/140)) ([f1476fd](https://github.com/metaneutrons/BFS/commit/f1476fd3e09e3b031fb595c4c22bc3477503e74f))
+* **inode:** start created inodes in the pending table ([#124](https://github.com/metaneutrons/BFS/issues/124)) ([9deac5b](https://github.com/metaneutrons/BFS/commit/9deac5b365a327737d208da4612c735ba75a82eb))
+* **namespace:** check delete protection on the inode the core reads ([#126](https://github.com/metaneutrons/BFS/issues/126)) ([e0a4cfe](https://github.com/metaneutrons/BFS/commit/e0a4cfea2f532d926d99b6d9e46f82c0c779e312))
+* **namespace:** delete an object with one name lookup ([#129](https://github.com/metaneutrons/BFS/issues/129)) ([381eee0](https://github.com/metaneutrons/BFS/commit/381eee08b5a88cde5d3c643c45cd38c8a6dcae41))
+
 ## [0.3.0](https://github.com/metaneutrons/BFS/compare/v0.2.1...v0.3.0) (2026-10-12)
 
 
