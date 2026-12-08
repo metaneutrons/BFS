@@ -1738,16 +1738,18 @@ static void ExNextReadInodes(struct bfs_handler *h, exnext_batch_t *b)
 /* The inode of the entry ExNextEntry returned last: the batch's copy while it
  * is current, otherwise a fresh read. */
 static bfs_err_t ExNextInode(struct bfs_handler *h, const exnext_batch_t *b,
-                             const exnext_entry_t *e, bfs_inode_t *out)
+                             const exnext_entry_t *e, bfs_inode_t *out,
+                             const bfs_inode_t **inode_out)
 {
     uint8_t k = b->read_index[e - b->entries];
     if (b->results[k] == BFS_OK && b->inode_root == h->fs.inode_tree.root &&
         b->inode_generation == h->fs.inode_tree.generation &&
         b->pending_version == bfs_inode_pending_version(&h->fs.inode_tree) &&
         b->recovery_generation == h->fs.recovery_generation) {
-        *out = b->inodes[k];
+        *inode_out = &b->inodes[k];
         return BFS_OK;
     }
+    *inode_out = out;
     return bfs_inode_read(&h->fs.inode_tree, e->ino, out);
 }
 
@@ -1816,7 +1818,11 @@ static void FillFib(struct FileInfoBlock *fib, const char *name, uint8_t name_le
                     uint32_t ino, uint32_t type, uint64_t size, uint32_t prot,
                     const bfs_inode_t *inode)
 {
-    memset(fib, 0, sizeof(*fib));
+    /* Every field is set below, so only the reserved tail is cleared; a full
+     * memset of the 260-byte block is a large share of an ExNext on 68k. */
+    memset(fib->fib_Reserved, 0, sizeof(fib->fib_Reserved));
+    fib->fib_Comment[0] = 0;
+    fib->fib_Comment[1] = 0;
     fib->fib_DiskKey = ino;
     fib->fib_DirEntryType = DosEntryType(type);
     fib->fib_EntryType = fib->fib_DirEntryType;
@@ -1829,6 +1835,7 @@ static void FillFib(struct FileInfoBlock *fib, const char *name, uint8_t name_le
     if (name_len > 107) name_len = 107;
     fib->fib_FileName[0] = name_len;
     memcpy(&fib->fib_FileName[1], name, name_len);
+    fib->fib_FileName[1 + name_len] = 0; /* name_len <= 107: index <= 108 - 1 */
 
     /* Date (modification time) */
     if (inode) {
@@ -1837,6 +1844,12 @@ static void FillFib(struct FileInfoBlock *fib, const char *name, uint8_t name_le
         fib->fib_Date.ds_Tick = bfs_be16(inode->modify_ticks);
         fib->fib_OwnerUID = bfs_be16(inode->uid);
         fib->fib_OwnerGID = bfs_be16(inode->gid);
+    } else {
+        fib->fib_Date.ds_Days = 0;
+        fib->fib_Date.ds_Minute = 0;
+        fib->fib_Date.ds_Tick = 0;
+        fib->fib_OwnerUID = 0;
+        fib->fib_OwnerGID = 0;
     }
 }
 
@@ -1899,6 +1912,8 @@ static bfs_err_t FillFibComment(struct bfs_handler *h, struct FileInfoBlock *fib
     if (err != BFS_OK) return err;
     fib->fib_Comment[0] = (UBYTE)length;
     memcpy(&fib->fib_Comment[1], comment, length); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    /* A shorter comment keeps a terminator, as the cleared block had. */
+    if (length < BFS_COMMENT_BUFFER - 1) fib->fib_Comment[1 + length] = 0;
     return BFS_OK;
 }
 
@@ -3208,8 +3223,6 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
             const exnext_batch_t *b = lk->cursor->batch;
             ctx.got_entry = true;
             ctx.name_len = entry->name_len;
-            memcpy(namebuf, entry->name,
-                   entry->name_len < EXNEXT_NAME_KEEP ? entry->name_len : EXNEXT_NAME_KEEP);
             ctx.ino_out = entry->ino;
             ctx.type_out = entry->type;
             ctx.pos_out = entry->pos;
@@ -3223,18 +3236,21 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         }
 
         /* Read inode for size, protection, dates */
+        /* A batch entry serves its name and inode copy in place. */
         bfs_inode_t en_inode;
+        const bfs_inode_t *inode = &en_inode;
+        const char *en_name = entry ? entry->name : namebuf;
         uint64_t en_size = 0; uint32_t en_prot = 0;
-        err = entry ? ExNextInode(h, lk->cursor->batch, entry, &en_inode)
+        err = entry ? ExNextInode(h, lk->cursor->batch, entry, &en_inode, &inode)
                     : bfs_inode_read(&h->fs.inode_tree, ctx.ino_out, &en_inode);
         if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        en_size = ((uint64_t)bfs_be32(en_inode.size_hi) << 32) | bfs_be32(en_inode.size_lo);
-        en_prot = bfs_be32(en_inode.protection);
-        FillFib(fib, namebuf, ctx.name_len, ctx.ino_out, ctx.type_out, en_size, en_prot, &en_inode);
+        en_size = ((uint64_t)bfs_be32(inode->size_hi) << 32) | bfs_be32(inode->size_lo);
+        en_prot = bfs_be32(inode->protection);
+        FillFib(fib, en_name, ctx.name_len, ctx.ino_out, ctx.type_out, en_size, en_prot, inode);
 #ifndef BFS_AROS_NX_ABI
         if (pkt->dp_Type == BFS_ACTION_EXAMINE_NEXT64) FillFib64(fib, en_size);
 #endif
-        err = FillFibComment(h, fib, ctx.ino_out, &en_inode);
+        err = FillFibComment(h, fib, ctx.ino_out, inode);
         if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
         CursorRemember(lk, position + 1, &ctx.pos_out, consumed_stop);
         fib->fib_DiskKey = (LONG)(position + 1);
