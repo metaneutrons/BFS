@@ -215,6 +215,7 @@ bfs_err_t bfs_dir_init(bfs_dir_tree_t *dt, bfs_bio_t *bio,
 {
     if (!dt) return BFS_ERR_INVAL;
     dt->sticky_err = BFS_OK;
+    dt->empty_valid = false;
     return bfs_btree_init(&dt->tree, bio, alloc, &dir_ops, root, txn_id);
 }
 
@@ -559,6 +560,25 @@ static bfs_err_t find_in_hash(bfs_dir_tree_t *dt, uint32_t owner, uint32_t hash,
     return run_scan(dt, NULL, start, &sc);
 }
 
+/* Remember that no entry of owner has this hash, as of the tree's state now. */
+static void note_empty_hash(bfs_dir_tree_t *dt, uint32_t owner, uint32_t hash)
+{
+    dt->empty_valid = true;
+    dt->empty_owner = owner;
+    dt->empty_hash = hash;
+    dt->empty_root = dt->tree.root;
+    dt->empty_generation = dt->tree.generation;
+}
+
+/* True if note_empty_hash recorded this owner and hash and the tree has not
+ * changed since. Every node write and root change advances the generation. */
+static bool hash_known_empty(const bfs_dir_tree_t *dt, uint32_t owner, uint32_t hash)
+{
+    return dt->empty_valid && dt->empty_owner == owner &&
+           dt->empty_hash == hash && dt->empty_root == dt->tree.root &&
+           dt->empty_generation == dt->tree.generation;
+}
+
 /* Find an entry by name. The common case, a short name alone with its hash at
  * ordinal 0, is one search that the tree's location hints can answer. */
 static bfs_err_t find_entry(bfs_dir_tree_t *dt, uint32_t owner,
@@ -589,9 +609,13 @@ static bfs_err_t find_entry(bfs_dir_tree_t *dt, uint32_t owner,
         /* Ordinal 0 can be free while a later ordinal of the hash is used. */
         uint8_t found[KEY_SIZE];
         err = bfs_btree_lower_bound(&dt->tree, key, found);
-        if (err == BFS_ERR_NOTFOUND) return BFS_OK;
+        if (err == BFS_ERR_NOTFOUND ||
+            ((err == BFS_OK || err == BFS_ERR_AGAIN) &&
+             memcmp(found, key, BFS_DIR_KEY_ORDINAL) != 0)) {
+            note_empty_hash(dt, owner, hash);
+            return BFS_OK;
+        }
         if (err != BFS_OK && err != BFS_ERR_AGAIN) return err;
-        if (memcmp(found, key, BFS_DIR_KEY_ORDINAL) != 0) return BFS_OK;
     } else {
         return err;
     }
@@ -641,14 +665,17 @@ static bfs_err_t dir_insert(bfs_dir_tree_t *dt, uint32_t parent_id,
         return BFS_ERR_INVAL;
 
     uint32_t hash = bfs_dir_name_hash(name, name_len);
-    dir_find_t find;
-    memset(&find, 0, sizeof(find));
-    find.name = name;
-    find.len = name_len;
-    bfs_err_t err = find_in_hash(dt, parent_id, hash, &find);
-    if (err != BFS_OK) return err;
-    if (find.found) return BFS_ERR_EXISTS;
-    uint32_t ordinal = find.gap ? find.free_ordinal : find.next_ordinal;
+    uint32_t ordinal = 0;
+    if (!hash_known_empty(dt, parent_id, hash)) {
+        dir_find_t find;
+        memset(&find, 0, sizeof(find));
+        find.name = name;
+        find.len = name_len;
+        bfs_err_t err = find_in_hash(dt, parent_id, hash, &find);
+        if (err != BFS_OK) return err;
+        if (find.found) return BFS_ERR_EXISTS;
+        ordinal = find.gap ? find.free_ordinal : find.next_ordinal;
+    }
     if (at) {
         /* A taken ordinal fails in insert_records with BFS_ERR_EXISTS. */
         if (at->hash != hash) return BFS_ERR_INVAL;
