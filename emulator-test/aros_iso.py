@@ -2,7 +2,6 @@
 """Build a temporary BIOS boot CD from an upstream AROS x86-64 ISO."""
 import re
 import shutil
-import subprocess
 
 
 def patch_grub(text, serial=False):
@@ -19,8 +18,7 @@ def patch_grub(text, serial=False):
 def remaster(run_checked, base_iso, iso, staging, maps, serial):
     grub = staging / "grub.cfg"
     run_checked([shutil.which("xorriso"), "-osirrox", "on", "-indev", base_iso,
-                 "-extract", "/boot/grub/grub.cfg", grub],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                 "-extract", "/boot/grub/grub.cfg", grub])
     grub.chmod(0o644)
     grub.write_text(patch_grub(grub.read_text(encoding="ascii"), serial), encoding="ascii")
     maps = [*maps, "-map", grub, "/boot/grub/grub.cfg"]
@@ -33,5 +31,4 @@ def remaster(run_checked, base_iso, iso, staging, maps, serial):
                  "-boot_image", "any", "emul_type=no_emulation",
                  "-boot_image", "any", "load_size=2048",
                  "-boot_image", "any", "boot_info_table=on",
-                 "-boot_image", "grub", "grub2_boot_info=on"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                 "-boot_image", "grub", "grub2_boot_info=on"])
