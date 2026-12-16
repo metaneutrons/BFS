@@ -56,8 +56,8 @@ jobs:
         id: toolchain
         run: |
           set -euo pipefail
-          docker pull "$AMIGA_GCC_IMAGE"
-          container=$(docker create "$AMIGA_GCC_IMAGE")
+          image=$(tools/pull-ci-image.sh "$AMIGA_GCC_IMAGE")
+          container=$(docker create --pull=never "$image")
           trap 'docker rm -f "$container" >/dev/null 2>&1' EXIT
           docker cp "$container:/opt/amiga" "$RUNNER_TEMP/amiga"
           echo "$RUNNER_TEMP/amiga/bin" >> "$GITHUB_PATH"

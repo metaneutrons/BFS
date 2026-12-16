@@ -536,21 +536,12 @@ Mac noch auf Cachy installiert ist.
    Freigabe-Warteschlange, die auf dem Amiga per malloc wächst.
 9. Nicht getestet: echte Hardware, MorphOS und OS4 nativ, andere
    Kickstart-Versionen, 68000.
-10. Natives AROS x86_64 (PR #86): `make aros AROS_ROOT=<AROS-NX>` und
-    `make aros-ci-test` bestehen alle 52 Integrationstests auf dem
-    AROS-NX-ISO `7d0a509` unter QEMU (q35). Vereinbart: hier pausieren, bis
-    #86 gemergt und ein BFS-Release getaggt ist; zuerst `aros-tools` und
-    `aros-toolchains` (auch ESP32) fertigstellen, dann BFS als metamake-Paket
-    in AROS-NX aufnehmen, das ein BFS-Release per `%fetch` holt. Gepflegt
-    wird nur hier. Offen für die BFS-CI: ein festes AROS-NX-SDK und Boot-ISO
-    als Release-Artefakt.
-11. Für `aros-toolchains`: Das in Release v0.1.4 mitgelieferte
-    `aros-collect` 0.3.12 lässt beim Linken mit `startup.o`
-    `__eh_frame_start` offen; AROS lädt das Programm dann nicht („file is
-    not executable“). `aros-collect` 0.3.19 aus `aros-tools`, mit dem auch
-    AROS-NX baut, löst es auf. BFS linkt deshalb mit dem `aros-collect` der
-    installierten `aros-tools`. In AROS-NX selbst wurde beim Nachweis kein
-    Fehler gefunden: Die Abstürze kamen von falsch gelinkten BFS-Programmen.
+10. Natives AROS x86_64 (16.12.2026) mit einem regulären AROS-SDK bauen.
+    `AROS_CC` bezeichnet den Cross-Compiler, `AROS_SDK` bei Bedarf das
+    passende Developer-Verzeichnis. Für `make aros-ci-test` zusätzlich
+    `AROS_ISO` auf das passende GRUB-Bootmedium setzen. Siehe README.
+    Der Handler verwendet die aktuelle DOS64-Schnittstelle. Ein späteres
+    AROS-Paket kann das BFS-Quellarchiv eines Releases beziehen.
 
 ## 8. Arbeitsregeln
 

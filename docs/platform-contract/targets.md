@@ -10,16 +10,16 @@ only to build an artifact is not evidence that the artifact can run there.
 | Linux build container | Debian 12 amd64 | CI pins the Debian 12 image digest and builds the host core, tools and test suite inside it | M3 implemented |
 | Linux FUSE runtime | Dedicated Linux VM or runner with `/dev/fuse` and `CAP_SYS_ADMIN` | Docker Desktop on macOS is not FUSE-mount evidence | External CI/runtime prerequisite |
 | Amiga driver | 68080-capable hardware plus the existing 68k build path | Keep current integration suite; hardware evidence remains a separate issue | Existing scope |
-| AROS first target | non-SMP `pc-x86_64`, `x86_64-unknown-aros` | Use the checked AROS-NG toolchain manifest and SDK produced by that tree | Available locally |
-| AROS runtime | AROS-NG `pc-x86_64` image or bootable target | Packet-level adapter test after core extraction | Deferred after M6/M7 design |
+| AROS first target | `pc-x86_64`, `x86_64-unknown-aros` | AROS cross-compiler and matching SDK | Built locally with Clang |
+| AROS runtime | QEMU q35 with the upstream x86_64 SMP BIOS boot CD | Run the packet-level handler suite with `make aros-ci-test` | 55 of 55 checks passed locally |
 | MorphOS | PowerPC MorphOS with an officially licensed SDK and hardware or supported emulator | Native ABI, SDK, runtime and test media must be supplied before implementation | Blocked: none is present in this workspace |
 
-The local AROS-NG checkout records a macOS-aarch64 host artifact for
-`pc-x86_64`, target triple `x86_64-unknown-aros`, LLVM 11.0.0, and a SHA-256
-locked toolchain archive. M7 must cite the exact lock entry and the AROS source
-revision in its evidence. It must not reuse the `BFS_AMIGA` preprocessor branch:
-that branch assumes 68k big-endian execution, while the selected AROS target is
-little-endian x86_64.
+The little-endian x86_64 build uses `BFS_AROS`, the standard AROS DOS64
+pointer-based packets and the SDK's `fib_Size64` and `fib_NumBlocks64` fields.
+The local run on 2026-12-16 used the upstream SMP nightly ISO (SHA-256
+`225cfe40edb82ed928703f6409336f5200c30754ff6f0bc4594b31000e6700b8`).
+This identifies the tested input. The build accepts a caller-supplied SDK
+and ISO and does not pin a nightly in CI.
 
 MorphOS is intentionally a blocker, not a guessed target. Before M8, obtain
 and record the MorphOS SDK version, target compiler, ABI conventions, SDK

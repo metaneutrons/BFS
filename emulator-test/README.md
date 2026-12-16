@@ -185,23 +185,21 @@ the reset; the AROS ROM halts at that point, also without BFS.
 
 ## Native AROS x86_64
 
-`make aros-ci-test AROS_ROOT=/path/to/AROS-NX` runs the same integration
-suite on native AROS x86_64. It builds the handler and `bfs-test` with the
-checkout's locked toolchain and SDK, then `aros-ci-test.py`:
+Set [the compiler and SDK](../README.md#native-aros-x86_64) and run
+`make aros-ci-test AROS_ISO=/path/to/AROS-nightly-smp.iso`. Use a matching
+upstream GRUB BIOS ISO with a `pc` or `pc-smp` boot entry.
 
-1. formats a raw 32 MiB BFS disk with the host `bfs` command,
-2. adds `L:bfshandler`, the Mountlist `DEVS:DOSDrivers/BFS0` for the first
-   AHCI port, `C:bfs-test` and an `S:User-Startup` that runs
-   `bfs-test BFS0: SERIAL` to the checkout's `aros-x86_64-pc.iso` with
-   `xorriso`,
-3. boots it in QEMU on the q35 machine, as `aros test` does,
-4. collects the result log, which `SERIAL` mirrors line by line to the debug
-   console, from the serial port, and verifies it like the FS-UAE result.
+1. The host command formats a temporary 32 MiB BFS disk.
+2. The runner adds `L:bfshandler`, `DEVS:DOSDrivers/BFS0`, `C:bfs-test`
+   and a startup script to a temporary CD. It enables serial debugging
+   and rebuilds the BIOS El Torito entry with xorriso.
+3. QEMU boots a q35 machine with the BFS disk on the first AHCI port.
+4. The runner checks the guest log, test inventory and completion marker.
+   It accepts both plain serial records and SMP debug prefixes.
 
-On 64-bit AROS the two 64-bit packet tests use the OS4- and MorphOS-style
-calls of `dos64.library`, because these packets carry their values in the
-ordinary pointer-sized packet fields there. The evidence directory, with the
-serial log and the extended ISO, is printed at the start.
+The tests use `dos64.library` for operations beyond 4 GiB, including
+pointer-based seek and resize calls and the 64-bit fields of the standard
+`FileInfoBlock`. The runner prints the evidence directory at startup.
 
 ## External Benchmark Assets
 

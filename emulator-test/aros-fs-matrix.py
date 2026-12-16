@@ -33,6 +33,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from aros_iso import remaster  # noqa: E402
 from ci_runner import stop_process_group  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,20 +88,6 @@ def user_startup(names, start, mode="normal", test=False):
     return "\n".join(lines) + "\n"
 
 
-def patch_grub(text, serial=False):
-    """Boot the first GRUB entry without waiting for the menu.
-
-    AROS reads the debug option only as " debug=serial" with a leading space
-    (arch/all-native/bootconsole/common.c); the default port is COM1."""
-    entry = "multiboot2 /boot/pc/bootstrap.xz ATA=32bit $bootstrap_flags"
-    if "set timeout=5" not in text or entry not in text:
-        raise ValueError("unexpected grub.cfg layout in the AROS ISO")
-    text = text.replace("set timeout=5", "set timeout=0", 1)
-    if serial:
-        text = text.replace(entry, entry + " debug=serial", 1)
-    return text
-
-
 def build_iso(args, run_dir, names, start):
     staging = run_dir / "staging"
     staging.mkdir()
@@ -118,29 +105,13 @@ def build_iso(args, run_dir, names, start):
         device, handler, dostype, _ = FILESYSTEMS[name]
         (staging / device).write_text(mountlist(handler, dostype, port), encoding="ascii")
         maps += ["-map", staging / device, f"/Devs/DOSDrivers/{device}"]
-    grub = staging / "grub.cfg"
-    run_checked([shutil.which("xorriso"), "-osirrox", "on", "-indev", args.iso,
-                 "-extract", "/boot/grub/grub.cfg", grub],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    grub.chmod(0o644)
-    grub.write_text(patch_grub(grub.read_text(encoding="ascii"), args.serial), encoding="ascii")
     (staging / "return").write_text("\n", encoding="ascii")
     (staging / "User-Startup").write_text(user_startup(names, start, args.mode, bool(args.test)),
                                           encoding="ascii")
-    maps += ["-map", grub, "/boot/grub/grub.cfg", "-map", staging / "return", "/S/return",
+    maps += ["-map", staging / "return", "/S/return",
              "-map", staging / "User-Startup", "/S/User-Startup"]
     iso = run_dir / "bench.iso"
-    # The vanilla ISO is a GPT hybrid whose partitions xorriso cannot replay;
-    # QEMU needs only the BIOS El Torito image, rebuilt with GRUB's boot info.
-    run_checked([shutil.which("xorriso"), "-indev", args.iso, "-outdev", iso, *maps,
-                 "-boot_image", "any", "discard",
-                 "-boot_image", "any", "cat_path=/boot.catalog",
-                 "-boot_image", "grub", "bin_path=/boot/grub/i386-pc/eltorito.img",
-                 "-boot_image", "any", "emul_type=no_emulation",
-                 "-boot_image", "any", "load_size=2048",
-                 "-boot_image", "any", "boot_info_table=on",
-                 "-boot_image", "grub", "grub2_boot_info=on"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    remaster(run_checked, args.iso, iso, staging, maps, args.serial)
     return iso
 
 

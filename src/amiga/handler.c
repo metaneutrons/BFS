@@ -28,14 +28,8 @@
 #ifdef BFS_AROS
 #include <aros/asmcall.h>
 #include <dos/dos64.h>
-/* Vanilla AROS (dos64.library since 2026) follows MorphOS: the 64-bit
- * examine packets take a standard FileInfoBlock with fib_Size64, and
- * ACTION_SEEK64 and ACTION_SET_FILE_SIZE64 pass their quadwords by pointer.
- * The older AROS-NX headers define a separate, wider FileInfoBlock64 and
- * pass the values in the packet fields. fib_Size64 tells the two apart. */
-#ifndef fib_Size64
-#define BFS_AROS_NX_ABI 1
-#endif
+/* dos64.library uses the standard FileInfoBlock and passes 64-bit
+ * seek and resize arguments by pointer. */
 #endif
 #ifdef BFS_MORPHOS
 #include <emul/emulinterface.h>
@@ -1853,26 +1847,6 @@ static void FillFib(struct FileInfoBlock *fib, const char *name, uint8_t name_le
     }
 }
 
-#ifdef BFS_AROS_NX_ABI
-static void FillFib64(struct FileInfoBlock64 *destination,
-                      const struct FileInfoBlock *source, uint64_t size)
-{
-    memset(destination, 0, sizeof(*destination));
-    destination->fib_DiskKey = source->fib_DiskKey;
-    destination->fib_DirEntryType = source->fib_DirEntryType;
-    memcpy(destination->fib_FileName, source->fib_FileName,
-           sizeof(destination->fib_FileName));
-    destination->fib_Protection = source->fib_Protection;
-    destination->fib_EntryType = source->fib_EntryType;
-    destination->fib_Size = size;
-    destination->fib_NumBlocks = size / 512 + (size % 512 != 0);
-    destination->fib_Date = source->fib_Date;
-    memcpy(destination->fib_Comment, source->fib_Comment,
-           sizeof(destination->fib_Comment));
-    destination->fib_OwnerUID = source->fib_OwnerUID;
-    destination->fib_OwnerGID = source->fib_OwnerGID;
-}
-#else
 static void FillFib64(struct FileInfoBlock *fib, uint64_t size)
 {
     uint64_t blocks = size / 512 + (size % 512 != 0);
@@ -1883,7 +1857,6 @@ static void FillFib64(struct FileInfoBlock *fib, uint64_t size)
     if (size > INT32_MAX) fib->fib_Size = 0;
     if (blocks > INT32_MAX) fib->fib_NumBlocks = 0;
 }
-#endif
 
 /* Read an object's comment into a C string of BFS_COMMENT_BUFFER bytes. Only
  * an inode with HAS_COMMENT has one, so most objects need no directory
@@ -3138,14 +3111,7 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
     case BFS_ACTION_EXAMINE_OBJECT64:
     case ACTION_EXAMINE_OBJECT: {
         bfs_lock_t *lk = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
-#ifdef BFS_AROS_NX_ABI
-        struct FileInfoBlock local_fib;
-        bool wide_fib = pkt->dp_Type == BFS_ACTION_EXAMINE_OBJECT64;
-        struct FileInfoBlock *fib = wide_fib ? &local_fib :
-            (struct FileInfoBlock *)BADDR(pkt->dp_Arg2);
-#else
         struct FileInfoBlock *fib = (struct FileInfoBlock *)BADDR(pkt->dp_Arg2);
-#endif
         if (!lk || !pkt->dp_Arg2) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
         if (!LockIsOwned(h, lk)) { res2 = ERROR_INVALID_LOCK; break; }
 
@@ -3163,17 +3129,11 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
         FillFib(fib, name, name_len, lk->ino, lk->type, size, prot,
                 &inode);
-#ifndef BFS_AROS_NX_ABI
         if (pkt->dp_Type == BFS_ACTION_EXAMINE_OBJECT64) FillFib64(fib, size);
-#endif
         err = FillFibComment(h, fib, lk->ino, &inode);
         if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
         /* Store scan index 0 in fib_DiskKey for EXAMINE_NEXT */
         fib->fib_DiskKey = 0;
-#ifdef BFS_AROS_NX_ABI
-        if (wide_fib)
-            FillFib64((struct FileInfoBlock64 *)BADDR(pkt->dp_Arg2), fib, size);
-#endif
         res1 = DOSTRUE;
         res2 = 0;
         break;
@@ -3183,26 +3143,12 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
     case BFS_ACTION_EXAMINE_NEXT64:
     case ACTION_EXAMINE_NEXT: {
         bfs_lock_t *lk = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
-#ifdef BFS_AROS_NX_ABI
-        struct FileInfoBlock local_fib;
-        bool wide_fib = pkt->dp_Type == BFS_ACTION_EXAMINE_NEXT64;
-        struct FileInfoBlock *fib = wide_fib ? &local_fib :
-            (struct FileInfoBlock *)BADDR(pkt->dp_Arg2);
-#else
         struct FileInfoBlock *fib = (struct FileInfoBlock *)BADDR(pkt->dp_Arg2);
-#endif
         if (!lk || !pkt->dp_Arg2) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
         if (!LockIsOwned(h, lk)) { res2 = ERROR_INVALID_LOCK; break; }
 
         char namebuf[BFS_NAME_MAX + 1];
-#ifdef BFS_AROS_NX_ABI
-        /* A wide request keeps its position in the caller's FileInfoBlock64. */
-        uint32_t position = wide_fib ?
-            (uint32_t)((struct FileInfoBlock64 *)BADDR(pkt->dp_Arg2))->fib_DiskKey :
-            (uint32_t)fib->fib_DiskKey;
-#else
         uint32_t position = (uint32_t)fib->fib_DiskKey;
-#endif
 #ifdef BFS_TRACE
         TraceCallBegin(h, lk, BFS_TRACE_EV_EXNEXT, position == 0, false, NULL);
 #endif
@@ -3247,17 +3193,11 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         en_size = ((uint64_t)bfs_be32(inode->size_hi) << 32) | bfs_be32(inode->size_lo);
         en_prot = bfs_be32(inode->protection);
         FillFib(fib, en_name, ctx.name_len, ctx.ino_out, ctx.type_out, en_size, en_prot, inode);
-#ifndef BFS_AROS_NX_ABI
         if (pkt->dp_Type == BFS_ACTION_EXAMINE_NEXT64) FillFib64(fib, en_size);
-#endif
         err = FillFibComment(h, fib, ctx.ino_out, inode);
         if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
         CursorRemember(lk, position + 1, &ctx.pos_out, consumed_stop);
         fib->fib_DiskKey = (LONG)(position + 1);
-#ifdef BFS_AROS_NX_ABI
-        if (wide_fib)
-            FillFib64((struct FileInfoBlock64 *)BADDR(pkt->dp_Arg2), fib, en_size);
-#endif
         res1 = DOSTRUE;
         res2 = 0;
         break;
@@ -4072,14 +4012,7 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
     case BFS_ACTION_EXAMINE_FH64:
     case ACTION_EXAMINE_FH: {
         bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
-#ifdef BFS_AROS_NX_ABI
-        struct FileInfoBlock local_fib;
-        bool wide_fib = pkt->dp_Type == BFS_ACTION_EXAMINE_FH64;
-        struct FileInfoBlock *fib = wide_fib ? &local_fib :
-            (struct FileInfoBlock *)BADDR(pkt->dp_Arg2);
-#else
         struct FileInfoBlock *fib = (struct FileInfoBlock *)BADDR(pkt->dp_Arg2);
-#endif
         if (!FindOpenFile(h, f) || !pkt->dp_Arg2) {
             res2 = ERROR_REQUIRED_ARG_MISSING; break;
         }
@@ -4097,16 +4030,10 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
                             name, &name_len);
         if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
         FillFib(fib, name, name_len, f->inode_nr, type, size, bfs_be32(inode.protection), &inode);
-#ifndef BFS_AROS_NX_ABI
         if (pkt->dp_Type == BFS_ACTION_EXAMINE_FH64) FillFib64(fib, size);
-#endif
         err = FillFibComment(h, fib, f->inode_nr, &inode);
         if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
         fib->fib_DiskKey = 0;
-#ifdef BFS_AROS_NX_ABI
-        if (wide_fib)
-            FillFib64((struct FileInfoBlock64 *)BADDR(pkt->dp_Arg2), fib, size);
-#endif
         res1 = DOSTRUE;
         res2 = 0;
         break;
@@ -4211,27 +4138,6 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
 
 #endif
 
-#ifdef BFS_AROS_NX_ABI
-    case BFS_ACTION_SEEK64:
-    case BFS_ACTION_SET_FILE_SIZE64: {
-        bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
-        res1 = -1;
-        if (!FindOpenFile(h, f)) { res2 = ERROR_INVALID_LOCK; break; }
-        if (pkt->dp_Type == BFS_ACTION_SET_FILE_SIZE64) {
-            uint64_t size;
-            res2 = ResizeFile(h, f, pkt->dp_Arg2, pkt->dp_Arg3, INT64_MAX, &size);
-            if (!res2) res1 = (bfs_packet_word_t)size;
-        } else {
-            int mode = FileSeekMode(pkt->dp_Arg3);
-            if (mode < 0) { res2 = ERROR_BAD_NUMBER; break; }
-            uint64_t previous = f->offset;
-            int64_t position = bfs_file_seek(f, pkt->dp_Arg2, mode);
-            res2 = position < 0 ? Pfs4ToDosError((bfs_err_t)position) : 0;
-            if (!res2) res1 = (bfs_packet_word_t)previous;
-        }
-        break;
-    }
-#else
     /* MorphOS and vanilla AROS pass input and output quadwords by pointer. */
     case BFS_ACTION_SEEK64:
     case BFS_ACTION_SET_FILE_SIZE64: {
@@ -4260,7 +4166,6 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         }
         break;
     }
-#endif
 
     default:
         res2 = ERROR_ACTION_NOT_KNOWN;

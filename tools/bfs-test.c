@@ -1295,7 +1295,7 @@ static BOOL examine_packet64(BPTR file, const char *path)
 
 #else
 /* The MorphOS-style calls of dos64.library: positions and sizes beyond
- * 4 GiB, and FileInfoBlock64 sizes from a handle and from a lock. */
+ * 4 GiB, and 64-bit file sizes from a handle and from a lock. */
 static BOOL morphos_packet_values(BPTR file)
 {
     QUAD offset = (1LL << 32) + 234;
@@ -1308,27 +1308,15 @@ static BOOL morphos_packet_values(BPTR file)
     return Read(file, databuf, 1) == 1 && databuf[0] == 'Y';
 }
 
-/* Vanilla AROS reports 64-bit sizes in fib_Size64 of a standard
- * FileInfoBlock; older AROS-NX headers use a wider FileInfoBlock64. */
-#ifdef fib_Size64
-#define TEST_FIB64 FileInfoBlock
-#define TEST_FIB_SIZE64 fib_Size64
-#define TEST_FIB_BLOCKS64 fib_NumBlocks64
-#else
-#define TEST_FIB64 FileInfoBlock64
-#define TEST_FIB_SIZE64 fib_Size
-#define TEST_FIB_BLOCKS64 fib_NumBlocks
-#endif
-
 static BOOL examine_packet64(BPTR file, const char *path)
 {
-    static struct TEST_FIB64 fib;
+    static struct FileInfoBlock fib;
     QUAD size = (1LL << 32) + 234;
-    BOOL ok = ExamineFH64(file, &fib, NULL) && fib.TEST_FIB_SIZE64 == (UQUAD)size &&
-              fib.TEST_FIB_BLOCKS64 == (UQUAD)((size + 511) / 512);
+    BOOL ok = ExamineFH64(file, &fib, NULL) && fib.fib_Size64 == (UQUAD)size &&
+              fib.fib_NumBlocks64 == (UQUAD)((size + 511) / 512);
     BPTR lock = ok ? Lock(path, SHARED_LOCK) : 0;
     if (!lock) return FALSE;
-    ok = Examine64(lock, &fib, NULL) && fib.TEST_FIB_SIZE64 == (UQUAD)size;
+    ok = Examine64(lock, &fib, NULL) && fib.fib_Size64 == (UQUAD)size;
     UnLock(lock);
     return ok;
 }

@@ -5,7 +5,7 @@
 #   make amiga       — cross-compile Amiga handler (requires bebbo's gcc)
 #   make aros        — cross-compile native AROS x86_64 handler, CLI and test program
 #   make aros-ci-test — run the integration test on AROS x86_64 in QEMU
-#   make aros-nx-check — compile the handler and bfs with the AROS-NX flags
+#   make aros-check — check the handler and CLI against the AROS SDK
 #   make morphos     — cross-compile the native MorphOS PowerPC handler, bfs and bfs-test
 #   make clean
 
@@ -13,17 +13,12 @@
 HOST_CC  = cc
 HOST_AR  = ar
 AMIGA_CC = m68k-amigaos-gcc
-# AROS_ROOT names an AROS-NX checkout with a pc-x86_64 build. Its
-# aros-toolchains.lock.toml selects the cross-toolchain, which the aros CLI
-# installs and verifies, so compiler and SDK come from one release.
-# AROS_TOOLCHAIN and AROS_BUILD override the two halves separately.
-AROS_ROOT ?=
-AROS_PRESET = pc-x86_64
-AROS_TOOLCHAIN ?=
-AROS_BUILD ?=
-# The linker driver of the installed aros-tools suite, the same that builds
-# AROS-NX; the toolchain's own copy is older.
-AROS_COLLECT ?= aros-collect
+# Use an AROS compiler driver and its normal SDK, or select a Developer tree.
+AROS_CC ?= x86_64-aros-gcc
+AROS_SDK ?=
+AROS_ISO ?=
+AROS_TARGET_FLAGS ?= -mcmodel=large -mno-red-zone
+AROS_FLAGS = $(AROS_TARGET_FLAGS) $(if $(AROS_SDK),--sysroot="$(AROS_SDK)")
 GCOVR    = gcovr
 GCOV     = gcov
 BFS_VERSION = $(strip $(shell cat version.txt))
@@ -47,27 +42,13 @@ AMIGA_WARNINGS = $(AMIGA_STRICT_WARNINGS) -Wno-pointer-sign
 AMIGA_CFLAGS = -std=c99 $(AMIGA_STRICT_WARNINGS) -O2 -m68020 -noixemul -fomit-frame-pointer \
                -Isrc/amiga $(INCLUDES) -DBFS_AMIGA=1 \
                -I$(AMIGA_PREFIX)/ndk-include
-AROS_CC = $(AROS_TOOLCHAIN)/bin/clang
-AROS_LD = $(AROS_TOOLCHAIN)/bin/ld.lld
-AROS_SYSROOT = $(AROS_BUILD)/SYS/Developer
 # What any AROS build of the handler and bfs must set: the AROS SDK headers
 # need GNU C, -std=gnu99 or later.
 AROS_REQUIRED_CFLAGS = -iquote src/amiga -I include \
               -DBFS_AROS=1 -DBFS_VERSION=\"$(BFS_VERSION)\"
-AROS_CFLAGS = --target=x86_64-unknown-aros --sysroot=$(AROS_SYSROOT) \
-              -std=gnu99 -O2 -Wall -Wextra -Werror \
+AROS_CFLAGS = $(AROS_FLAGS) -std=gnu99 -O2 -Wall -Wextra -Werror \
               -ffreestanding -fno-builtin -fno-stack-protector -fno-common \
-              -I$(AROS_BUILD)/SDK/include $(AROS_REQUIRED_CFLAGS)
-# The flags AROS-NX builds programs and disk handlers with, taken from the
-# compile_commands.json of its pc-x86_64 build (AROS-NX 74c85fa, September
-# 2026), plus -Werror for this check only. AROS-NX itself never uses -Werror.
-AROS_NX_CFLAGS = --target=x86_64-unknown-aros -DAMIGA=1 -D_AMIGA=1 -D__AROS__=1 \
-              -D__AROS_VERSION__=1 -I$(AROS_BUILD)/GENINCDIR \
-              -I$(AROS_BUILD)/SDK/include/aros/posixc -I$(AROS_BUILD)/SDK/include/aros/stdc \
-              -I$(AROS_BUILD)/SDK/include -I$(AROS_ROOT)/compiler/include \
-              -I$(AROS_ROOT)/arch/all-native/include -O3 -DNDEBUG --sysroot=$(AROS_SYSROOT) \
-              -ffreestanding -fno-builtin -fno-stack-protector -fno-strict-aliasing \
-              -fno-common -Wall -Wextra -Wno-unused-parameter -Werror
+              $(AROS_REQUIRED_CFLAGS)
 
 # ── Sources ─────────────────────────────────────────────────
 CORE_SRC = $(wildcard src/core/*.c)
@@ -121,7 +102,7 @@ AROS_DOS_NAME_TEST_BIN = $(BUILD_HOST)/test_dos_name_aros_profile
 # ── Phony targets ───────────────────────────────────────────
 .PHONY: setup check repository-audit quality-gates shellcheck actionlint secrets-scan analyze \
 	codacy-setup codacy-check \
-	host-test coverage sanitize amiga aros aros-ci-test aros-nx-check aros-nx-check-sources morphos \
+	host-test coverage sanitize amiga aros aros-ci-test aros-check morphos \
 	amiga-stresstest clean tools stress-test bench release \
 	conformance conformance-test linux-qualification-fast linux-qualification-soak \
 	linux-qualification-soak-preflight linux-qualification-soak-verify qualification-tests \
@@ -425,35 +406,17 @@ amiga-write-fs-compare-bench: AMIGA_WRITE_GUEST_FLAGS = -DBFS_PERF_CRC_SAMPLE_ST
 amiga-write-fs-compare-bench: AMIGA_COMPARE_GUEST_FILE = fs-compare-write-bench
 amiga-write-fs-compare-bench: amiga-fs-compare-bench
 
-aros:
-	@toolchain="$(AROS_TOOLCHAIN)"; build="$(AROS_BUILD)"; \
-	if [ -n "$(AROS_ROOT)" ]; then \
-		[ -n "$$build" ] || build="$(AROS_ROOT)/build/$(AROS_PRESET)"; \
-		if [ -z "$$toolchain" ]; then \
-			(cd "$(AROS_ROOT)" && aros toolchain install --preset $(AROS_PRESET) >/dev/null) || exit 2; \
-			toolchain=$$(cd "$(AROS_ROOT)" && aros toolchain path --preset $(AROS_PRESET)) || exit 2; \
-		fi; \
-	fi; \
-	if [ -z "$$toolchain" ] || [ ! -d "$$build/SDK/include" ]; then \
-		echo "make aros needs AROS_ROOT: an AROS-NX checkout with a $(AROS_PRESET) build" >&2; \
-		exit 2; \
-	fi; \
-	$(MAKE) $(BUILD_AROS)/bfshandler $(BUILD_AROS)/bfs $(BUILD_AROS)/bfs-test \
-		AROS_TOOLCHAIN="$$toolchain" AROS_BUILD="$$build"
+aros: $(BUILD_AROS)/bfshandler $(BUILD_AROS)/bfs $(BUILD_AROS)/bfs-test
 
-# The handler starts as a DOS process, so it has its own entry, its own heap
-# (heap_aros.c) and the static C library. Commands use the standard startup,
-# which opens their libraries, including the C library, through autoinit.
-AROS_BUILTINS = $(AROS_TOOLCHAIN)/lib/clang/11.0.0/lib/aros/libclang_rt.builtins-x86_64.a
-AROS_HANDLER_LIBS = $(AROS_SYSROOT)/lib/libamiga.a $(AROS_SYSROOT)/lib/libarossupport.a \
-	$(AROS_SYSROOT)/lib/libdos.a $(AROS_SYSROOT)/lib/libexec.a \
-	$(AROS_SYSROOT)/lib/libstdc.static.a $(AROS_BUILTINS)
-AROS_COMMAND_LIBS = $(AROS_SYSROOT)/lib/startup.o $(AROS_SYSROOT)/lib/libamiga.a \
-	$(AROS_SYSROOT)/lib/libarossupport.a $(AROS_SYSROOT)/lib/libdos.a \
-	$(AROS_SYSROOT)/lib/liblibinit.a $(AROS_SYSROOT)/lib/libautoinit.a \
-	$(AROS_SYSROOT)/lib/libstdc.a $(AROS_SYSROOT)/lib/libexec.a $(AROS_BUILTINS)
+# Do not reuse objects after switching SDKs or compiler drivers.
+.PHONY: aros-config-force
+$(BUILD_AROS)/.config: aros-config-force
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(AROS_CC)' '$(AROS_FLAGS)' > $@.tmp
+	@cmp -s $@.tmp $@ || mv -f $@.tmp $@
+	@rm -f $@.tmp
 
-$(BUILD_AROS)/%.o: %.c $(AROS_HEADERS)
+$(BUILD_AROS)/%.o: %.c $(AROS_HEADERS) Makefile version.txt $(BUILD_AROS)/.config
 	@mkdir -p $(dir $@)
 	$(AROS_CC) $(AROS_CFLAGS) -c -o $@ $<
 
@@ -461,54 +424,27 @@ $(BUILD_AROS)/%.o: %.c $(AROS_HEADERS)
 # (see AMIGA_WARNINGS).
 $(AROS_TEST_OBJS) $(AROS_BENCH_OBJS): AROS_CFLAGS += -Wno-pointer-sign
 
+# The handler has its own entry point and heap. Let the compiler driver
+# select the SDK libraries and runtime for the target.
 $(BUILD_AROS)/bfshandler: $(AROS_OBJS)
-	$(AROS_COLLECT) --ld "$(AROS_LD)" -- -r --sysroot="$(AROS_SYSROOT)" \
-		$(AROS_OBJS) -o $@ $(AROS_HANDLER_LIBS)
+	$(AROS_CC) $(AROS_FLAGS) -nostartfiles -static -o $@ $^
 
-$(BUILD_AROS)/bfs: $(AROS_CLI_OBJS)
-	$(AROS_COLLECT) --ld "$(AROS_LD)" -- -r --sysroot="$(AROS_SYSROOT)" \
-		$(AROS_CLI_OBJS) -o $@ $(AROS_COMMAND_LIBS)
-
-# The relative filesystem benchmark on AROS x86_64 (emulator-test/aros-fs-matrix.py);
-# AROS_TOOLCHAIN and AROS_BUILD as for make aros.
 aros-fs-compare-bench: $(BUILD_AROS)/fs-compare-bench
 
-$(BUILD_AROS)/fs-compare-bench: $(AROS_BENCH_OBJS)
-	$(AROS_COLLECT) --ld "$(AROS_LD)" -- -r --sysroot="$(AROS_SYSROOT)" \
-		$(AROS_BENCH_OBJS) -o $@ $(AROS_COMMAND_LIBS)
-
+$(BUILD_AROS)/bfs: $(AROS_CLI_OBJS)
 $(BUILD_AROS)/bfs-test: $(AROS_TEST_OBJS)
-	$(AROS_COLLECT) --ld "$(AROS_LD)" -- -r --sysroot="$(AROS_SYSROOT)" \
-		$(AROS_TEST_OBJS) -o $@ $(AROS_COMMAND_LIBS)
+$(BUILD_AROS)/fs-compare-bench: $(AROS_BENCH_OBJS)
 
-# The integration test on AROS x86_64: the AROS-NX boot ISO of AROS_ROOT,
-# extended by the handler, a Mountlist and the test program, in QEMU.
-# Compile the handler and bfs as an AROS-NX package build would, with its
-# flags and -Werror (docs/compiler-flags.md). Needs AROS_ROOT, an AROS-NX
-# checkout with a pc-x86_64 build; AROS_TOOLCHAIN and AROS_BUILD as for make aros.
-AROS_NX_CHECK_SRCS = $(filter-out tools/bfs-test.c,$(AROS_SRCS) $(AROS_CLI_SRCS))
+$(BUILD_AROS)/bfs $(BUILD_AROS)/bfs-test $(BUILD_AROS)/fs-compare-bench:
+	$(AROS_CC) $(AROS_FLAGS) -o $@ $^
 
-aros-nx-check:
-	@toolchain="$(AROS_TOOLCHAIN)"; build="$(or $(AROS_BUILD),$(AROS_ROOT)/build/$(AROS_PRESET))"; \
-	if [ -n "$(AROS_ROOT)" ] && [ -z "$$toolchain" ]; then \
-		(cd "$(AROS_ROOT)" && aros toolchain install --preset $(AROS_PRESET) >/dev/null) || exit 2; \
-		toolchain=$$(cd "$(AROS_ROOT)" && aros toolchain path --preset $(AROS_PRESET)) || exit 2; \
-	fi; \
-	if [ -z "$(AROS_ROOT)" ] || [ -z "$$toolchain" ] || [ ! -d "$$build/SDK/include" ]; then \
-		echo "make aros-nx-check needs AROS_ROOT: an AROS-NX checkout with a $(AROS_PRESET) build" >&2; \
-		exit 2; \
-	fi; \
-	$(MAKE) --no-print-directory aros-nx-check-sources AROS_TOOLCHAIN="$$toolchain" AROS_BUILD="$$build"
-
-aros-nx-check-sources:
-	@for source in $(AROS_NX_CHECK_SRCS); do \
-		$(AROS_CC) $(AROS_NX_CFLAGS) $(AROS_REQUIRED_CFLAGS) -fsyntax-only "$$source" || exit 1; \
-	done
-	@echo "AROS-NX flags: $(words $(AROS_NX_CHECK_SRCS)) sources compile without warnings."
+aros-check:
+	$(AROS_CC) $(AROS_CFLAGS) -O3 -DNDEBUG -fno-strict-aliasing \
+		-fsyntax-only $(AROS_SRCS) $(AROS_CLI_SRCS)
 
 aros-ci-test: aros $(BUILD_HOST)/bfs
-	python3 emulator-test/aros-ci-test.py \
-		--iso "$(or $(AROS_ISO),$(or $(AROS_BUILD),$(AROS_ROOT)/build/$(AROS_PRESET))/aros-x86_64-pc.iso)" \
+	@test -n "$(AROS_ISO)" || { echo "Set AROS_ISO to a bootable AROS x86_64 ISO" >&2; exit 2; }
+	python3 emulator-test/aros-ci-test.py --iso "$(AROS_ISO)" \
 		--handler $(BUILD_AROS)/bfshandler --test-binary $(BUILD_AROS)/bfs-test \
 		--bfs $(BUILD_HOST)/bfs
 
