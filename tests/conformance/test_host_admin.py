@@ -116,10 +116,58 @@ class HostMessagesTest(unittest.TestCase):
             missing = run("snapshot", "delete", str(image), "none")
         self.assertEqual(duplicate.returncode, 1)
         self.assertIn("already exists", duplicate.stderr)
-        self.assertIn("no '/'", invalid.stderr)
+        self.assertIn("neither '/' nor ':'", invalid.stderr)
         self.assertIn("not found", missing.stderr)
         for completed in (duplicate, invalid, missing):
             self.assertNotIn("error -", completed.stderr)
+
+
+class HostSnapshotTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.image = Path(self.directory.name) / "work.bfs"
+        with self.image.open("wb") as output:
+            output.truncate(IMAGE_BYTES)
+        formatted = run("format", str(self.image), "--label", "Work")
+        self.assertEqual(formatted.returncode, 0, formatted.stderr)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def snapshot(self, operation, *extra):
+        return run("snapshot", operation, str(self.image), *extra)
+
+    def test_create_list_delete_round_trip(self):
+        self.assertEqual(self.snapshot("list").stdout, "No snapshots.\n")
+        for name in ("first", "second"):
+            created = self.snapshot("create", name)
+            self.assertEqual(created.returncode, 0, created.stderr)
+        listed = self.snapshot("list")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(listed.stdout, "1 first\n2 second\n")
+        deleted = self.snapshot("delete", "first")
+        self.assertEqual(deleted.returncode, 0, deleted.stderr)
+        self.assertEqual(self.snapshot("list").stdout, "2 second\n")
+        self.assertEqual(self.snapshot("delete", "second").returncode, 0)
+        self.assertEqual(self.snapshot("list").stdout, "No snapshots.\n")
+
+    def test_invalid_names_are_reported_without_mutation(self):
+        before = self.image.read_bytes()
+        for name in ("a/b", "a:b", ".deleting_1", "x" * 32):
+            with self.subTest(name=name):
+                result = self.snapshot("create", name)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Snapshot names must", result.stderr)
+                self.assertEqual(self.image.read_bytes(), before)
+
+    def test_arguments_and_longest_valid_name(self):
+        for args in (("create",), ("delete",), ("list", "extra"),
+                     ("create", "name", "extra"), ("unknown",)):
+            with self.subTest(args=args):
+                self.assertEqual(self.snapshot(*args).returncode, 2)
+        name = "x" * 31
+        self.assertEqual(self.snapshot("create", name).returncode, 0)
+        self.assertIn(name, self.snapshot("list").stdout)
 
 
 if __name__ == "__main__":

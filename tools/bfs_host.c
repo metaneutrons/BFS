@@ -119,7 +119,7 @@ static bfs_err_t run_snapshot_operation(bfs_fs_t *fs, const char *operation, con
         if (error == BFS_OK && list.count == 0) printf("No snapshots.\n");
     }
     if (error == BFS_ERR_INVAL && name)
-        fputs("Snapshot names must have 1 to 31 characters and no '/'\n", stderr);
+        fputs("Snapshot names must have 1 to 31 bytes, contain neither '/' nor ':', and not start with '.deleting_'\n", stderr);
     else if (error != BFS_OK)
         bfs_host_report("Cannot run snapshot", operation, error);
     return error;

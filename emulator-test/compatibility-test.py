@@ -138,6 +138,8 @@ def refuse_current_media(emulator, handler, supported, images, kickstart, workbe
 SNAPSHOT_STARTUP = """FailAt 11
 C:cli-fixture Compat: >SYS:fixture-create.txt
 C:bfs snapshot create Compat: invalid/name >SYS:snapshot-invalid-name.txt
+C:bfs snapshot create Compat: invalid:name >SYS:snapshot-invalid-colon.txt
+C:bfs snapshot create Compat: .deleting_1 >SYS:snapshot-reserved-name.txt
 C:bfs snapshot dir Compat: smoke INVALID >SYS:snapshot-invalid-option.txt
 C:bfs snapshot create Compat: >SYS:snapshot-missing-name.txt
 FailAt 21
@@ -194,7 +196,9 @@ SNAPSHOT_OUTPUTS = {
     "snapshot-second-unmount.txt": b"Unmounted SnapshotSecond:\n",
     "snapshot-second-unmounted.txt": b"ABSENT OK\n",
     "snapshot-delete.txt": b"Snapshot deleted.\n",
-    "snapshot-invalid-name.txt": b"Snapshot names cannot contain '/'.\n",
+    "snapshot-invalid-name.txt": b"Snapshot names cannot contain '/' or ':'.\n",
+    "snapshot-invalid-colon.txt": b"Snapshot names cannot contain '/' or ':'.\n",
+    "snapshot-reserved-name.txt": b"Snapshot names cannot start with '.deleting_'.\n",
     "snapshot-invalid-option.txt": b"Valid DIR and INSPECT options are DIRS and FILES.\n",
     "snapshot-missing-name.txt": b"CREATE requires a name.\n",
     "info-missing-drive.txt": b"Cannot find handler for Missing:\n",
@@ -259,8 +263,8 @@ def check_snapshot_outputs(name, system):
     if (b"Block size: 4096\n" not in info or b" free\n" not in info or
             b"Commit:     " not in info):
         raise ValueError(f"{name}: bfs info omitted volume details")
-    if b"smoke" not in outputs["snapshot-list.txt"]:
-        raise ValueError(f"{name}: snapshot list omitted the created snapshot")
+    if b"#1  smoke" not in outputs["snapshot-list.txt"]:
+        raise ValueError(f"{name}: snapshot list omitted the snapshot ID or name")
     if (b"cli-file" not in outputs["snapshot-dir.txt"] or
             b"cli-dir" not in outputs["snapshot-dir.txt"] or
             b"(dir)" not in outputs["snapshot-dir.txt"]):

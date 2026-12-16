@@ -9,6 +9,25 @@
 
 #include "bfs_command.h"
 #include "snapshot_protocol.h"
+#include "../include/bfs_types.h"
+
+static int name_contains(const char *name, char character)
+{
+    while (*name) {
+        if (*name++ == character) return 1;
+    }
+    return 0;
+}
+
+static int reserved_snapshot_name(const char *name)
+{
+    static const char prefix[] = ".deleting_";
+    int index;
+    for (index = 0; index < 10; index++) {
+        if (name[index] != prefix[index]) return 0;
+    }
+    return 1;
+}
 
 static void put_protection(ULONG protection)
 {
@@ -62,12 +81,17 @@ static int snapshot_create_or_delete(struct MsgPort *port, const char *operation
         bfs_put(" does not accept an option.\n");
         return 10;
     }
-    if (bfs_equal_nocase(operation, "create") && bfs_contains_slash(name)) {
-        bfs_put("Snapshot names cannot contain '/'.\n");
+    if (bfs_equal_nocase(operation, "create") &&
+        (bfs_contains_slash(name) || name_contains(name, ':'))) {
+        bfs_put("Snapshot names cannot contain '/' or ':'.\n");
+        return 10;
+    }
+    if (bfs_equal_nocase(operation, "create") && reserved_snapshot_name(name)) {
+        bfs_put("Snapshot names cannot start with '.deleting_'.\n");
         return 10;
     }
     if (!bfs_build_name_bstr(bfs_bstr_bytes(&bstr), name)) {
-        bfs_put("Snapshot names must contain 1 to 31 characters.\n");
+        bfs_put("Snapshot names must contain 1 to 31 bytes.\n");
         return 10;
     }
     action = bfs_equal_nocase(operation, "create") ? BFS_ACTION_SNAPSHOT_CREATE
@@ -83,6 +107,25 @@ static int snapshot_create_or_delete(struct MsgPort *port, const char *operation
     }
     PrintFault(IoErr(), DOS_CSTR("bfs"));
     return 20;
+}
+
+static void put_snapshot_row(ULONG id, const char *name)
+{
+    bfs_put("  #");
+    bfs_putu64(id, 0);
+    bfs_put("  ");
+    bfs_putpad(name, 20);
+    bfs_put("\n");
+}
+
+static void put_snapshot_count(int count)
+{
+    if (count == 0) {
+        bfs_put("  (none)\n");
+        return;
+    }
+    bfs_putnum(count);
+    bfs_put(count == 1 ? " snapshot\n" : " snapshots\n");
 }
 
 static int snapshot_list(struct MsgPort *port, const char *drive, const char *name,
@@ -103,7 +146,7 @@ static int snapshot_list(struct MsgPort *port, const char *drive, const char *na
         LONG result = DoPkt(port, BFS_ACTION_SNAPSHOT_LIST, BFS_CLI_PTR(buffer),
                             (LONG)sizeof(buffer), (LONG)last_id, 0, 0);
         ULONG next_id;
-        ULONG snapshot_id, timestamp;
+        ULONG snapshot_id;
         char *snapshot_name;
         int length = 0;
 
@@ -117,32 +160,21 @@ static int snapshot_list(struct MsgPort *port, const char *drive, const char *na
         }
         next_id = (ULONG)IoErr();
         snapshot_name = buffer;
-        while (length < (int)sizeof(buffer) - 9 && snapshot_name[length]) length++;
-        if (length == (int)sizeof(buffer) - 9 || next_id <= last_id) {
+        while (length < 32 && snapshot_name[length]) length++;
+        if (length == 0 || length >= 32 || next_id <= last_id) {
             bfs_put("Invalid snapshot list response.\n");
             return 20;
         }
-        bfs_copy(&snapshot_id, buffer + length + 1, sizeof(snapshot_id));
-        bfs_copy(&timestamp, buffer + length + 5, sizeof(timestamp));
+        snapshot_id = bfs_load_be32(buffer + length + 1);
         if (snapshot_id != next_id) {
             bfs_put("Invalid snapshot list cursor.\n");
             return 20;
         }
         last_id = next_id;
-        bfs_put("  #");
-        bfs_putu64(snapshot_id, 0);
-        bfs_put("  ");
-        bfs_putpad(snapshot_name, 20);
-        if (timestamp > 0) put_date(timestamp);
-        else bfs_put("(no date)");
-        bfs_put("\n");
+        put_snapshot_row(snapshot_id, snapshot_name);
         count++;
     }
-    if (count == 0) bfs_put("  (none)\n");
-    else {
-        bfs_putnum(count);
-        bfs_put(count == 1 ? " snapshot\n" : " snapshots\n");
-    }
+    put_snapshot_count(count);
     return 0;
 }
 
@@ -174,7 +206,7 @@ static int snapshot_directory(struct MsgPort *port, const char *drive, int detai
         return 10;
     }
     if (!bfs_build_name_bstr(bfs_bstr_bytes(&request), name)) {
-        bfs_put("Snapshot names must contain 1 to 31 characters.\n");
+        bfs_put("Snapshot names must contain 1 to 31 bytes.\n");
         return 10;
     }
 
@@ -218,10 +250,10 @@ static int snapshot_directory(struct MsgPort *port, const char *drive, int detai
         if (detailed) {
             ULONG size_hi, size_lo, protection, days;
             bfs_putpad(entry_name, 26);
-            bfs_copy(&size_hi, buffer + BFS_SNAPSHOT_ENTRY_META_OFFSET, 4);
-            bfs_copy(&size_lo, buffer + BFS_SNAPSHOT_ENTRY_META_OFFSET + 4, 4);
-            bfs_copy(&protection, buffer + BFS_SNAPSHOT_ENTRY_META_OFFSET + 8, 4);
-            bfs_copy(&days, buffer + BFS_SNAPSHOT_ENTRY_META_OFFSET + 12, 4);
+            size_hi = bfs_load_be32(buffer + BFS_SNAPSHOT_ENTRY_META_OFFSET);
+            size_lo = bfs_load_be32(buffer + BFS_SNAPSHOT_ENTRY_META_OFFSET + 4);
+            protection = bfs_load_be32(buffer + BFS_SNAPSHOT_ENTRY_META_OFFSET + 8);
+            days = bfs_load_be32(buffer + BFS_SNAPSHOT_ENTRY_META_OFFSET + 12);
             if (type == 'D') bfs_put("       Dir  ");
             else bfs_putu64(((unsigned long long)size_hi << 32) | size_lo, 10);
             bfs_put("  ");
@@ -266,7 +298,7 @@ static int snapshot_mount(struct MsgPort *port, const char *drive,
         return 10;
     }
     if (!bfs_build_name_bstr(bfs_bstr_bytes(&request), name)) {
-        bfs_put("Snapshot names must contain 1 to 31 characters.\n");
+        bfs_put("Snapshot names must contain 1 to 31 bytes.\n");
         return 10;
     }
     result = snapshot_capability(port, BFS_SNAPSHOT_CAP_MOUNT_SOURCE);
