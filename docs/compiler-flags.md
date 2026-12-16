@@ -1,7 +1,7 @@
 # Compiler flags
 
 BFS is built by its own Makefile and, later, by other build systems such as an
-AROS-NX package. This document separates the flags every build must set from
+AROS package. This document separates the flags every build must set from
 the policy of BFS's own builds, so that another build system can use its own
 optimisation and warning settings without breaking BFS or being broken by it.
 
@@ -25,7 +25,7 @@ The Makefile names the AROS part `AROS_REQUIRED_CFLAGS`.
 
 ## What BFS does not depend on
 
-Tested on 10 October 2026 with the AROS-NX flags below and the host suites:
+Tested on 10 October 2026 with the host suites and an AROS cross-build:
 
 - the optimisation level (`-O2`, `-O3`, `-Os`);
 - `NDEBUG`: BFS uses no `assert`;
@@ -55,20 +55,17 @@ warning would then stop the whole system build. BFS instead checks the foreign
 policy itself, with `-Werror`, so a warning is fixed in BFS before a packager
 sees it.
 
-`make aros-nx-check AROS_ROOT=<AROS-NX checkout>` compiles the handler and
-`bfs` with the flags AROS-NX uses for programs and disk handlers (`-O3
--DNDEBUG -fno-strict-aliasing`, the SDK's `aros/stdc` headers, `-Wall -Wextra
--Wno-unused-parameter`, no `-std`), taken from the `compile_commands.json` of
-AROS-NX 74c85fa, plus `-Werror`. It needs a `pc-x86_64` build of that checkout.
-The check is not in CI yet, because AROS-NX publishes no SDK with a fixed
-identity.
+`make aros-check` runs a syntax check on the handler and the CLI with
+the same AROS compiler and SDK as `make aros`, using `-O3 -DNDEBUG
+-fno-strict-aliasing` and treating warnings as errors. The x86_64 build
+uses `-mcmodel=large -mno-red-zone`. The handler supplies its own entry
+point and heap and links with `-nostartfiles -static`. Commands use the
+compiler driver's standard startup.
 
-A package build takes its sources from the release asset
-`bfs-vX.Y.Z-source.tar.gz` and pins it with the SHA-256 from the release's
-`SHA256SUMS`; in AROS-NX that is `checksums=bfs-vX.Y.Z-source.tar.gz=sha256:<digest>`
-in `%fetch`. The archive unpacks to `bfs-vX.Y.Z-source/`, named like the
-archive, as AROS-NX ports assume for their source directory. It builds without
-git: the version comes from `version.txt`. See [release assets](../README.md#release-assets).
+A package build can use the release asset `bfs-vX.Y.Z-source.tar.gz`
+and the SHA-256 from the release's `SHA256SUMS`. It unpacks to
+`bfs-vX.Y.Z-source/` and reads its version from `version.txt`.
+See [release assets](../README.md#release-assets).
 
 ## Targets
 
@@ -77,11 +74,6 @@ git: the version comes from `version.txt`. See [release assets](../README.md#rel
 | Host clang and GCC | macOS, Linux | CI host jobs, `-Werror` |
 | GCC 16 | Linux | locally (11 October 2026) |
 | m68k-amigaos-gcc 6.5 | AmigaOS handler, `bfs`, tests | CI Amiga job, `-Werror` |
-| AROS clang 11, x86_64 | AROS handler, `bfs`, `bfs-test` | `make aros`, `make aros-nx-check`; not in CI |
-| AROS clang 11, arm and aarch64 | AROS-NX presets `arm-raspi`, `rpi-aarch64` | core only, locally with approximated headers |
+| AROS clang 11, x86_64 | AROS handler, `bfs`, `bfs-test` | `make aros`, `make aros-check`, `make aros-ci-test` locally |
 
-AROS-NX builds every package for `pc-x86_64`, `arm-raspi` and `rpi-aarch64`.
-BFS is qualified on none of them natively yet; the x86_64 port comes first
-(M8 in the [cross-platform plan](plans/cross-platform-development.md)). An
-AROS-NX package should therefore enter the default build of `pc-x86_64` only,
-and the ARM targets only after their own qualification.
+Other native AROS architectures require separate qualification.

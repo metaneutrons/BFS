@@ -156,23 +156,28 @@ Output: `build/amiga/bfshandler`
 
 ### Native AROS x86_64
 
-`make aros` builds the handler, `bfs` and the integration test program for
-native AROS x86_64 from an AROS-NX checkout with a `pc-x86_64` build. The
-checkout's `aros-toolchains.lock.toml` selects the cross-toolchain, which the
-`aros` CLI installs and verifies, and the SDK comes from the same build:
+Use an AROS x86_64 cross compiler and a matching upstream AROS SDK with
+`dos64.library` and the standard `FileInfoBlock` extensions. The compiler
+driver handles startup files, libraries and linking. No AROS source checkout
+or package manager is required.
 
 ```sh
-make aros AROS_ROOT=/path/to/AROS-NX
-make aros-ci-test AROS_ROOT=/path/to/AROS-NX
+export AROS_CC=/path/to/aros-toolchain/bin/clang
+export AROS_SDK=/path/to/AROS/Developer
+make aros
+make aros-check
+make aros-ci-test AROS_ISO=/path/to/AROS-nightly-smp.iso
 ```
 
-The outputs are in `build/aros/pc-x86_64`. `make aros-ci-test` boots the
-checkout's `aros-x86_64-pc.iso` in QEMU, extended by the handler, a Mountlist
-and the test program, and runs the same integration test as the FS-UAE run
-on a raw BFS disk. It needs `qemu-system-x86_64` and `xorriso`. Neither target
-runs in CI yet: that needs an AROS-NX SDK and boot ISO with a fixed identity,
-which AROS-NX does not publish. `make aros-nx-check AROS_ROOT=/path/to/AROS-NX`
-compiles the handler and `bfs` with the flags of an AROS-NX package build.
+`AROS_CC` defaults to `x86_64-aros-gcc`. Omit `AROS_SDK` if the compiler
+already uses the matching SDK. The example uses Clang configured for AROS.
+The handler, `bfs` and `bfs-test` are written to `build/aros/pc-x86_64`.
+`make aros-fs-compare-bench` builds the optional benchmark.
+
+The [QEMU test](emulator-test/README.md#native-aros-x86_64) requires
+`qemu-system-x86_64`, `xorriso` and a matching x86_64 AROS boot ISO with
+GRUB BIOS support. It uses a temporary copy of the CD and a fresh BFS disk.
+Native x86_64 tests currently run locally.
 
 ### Native MorphOS PowerPC (build only)
 

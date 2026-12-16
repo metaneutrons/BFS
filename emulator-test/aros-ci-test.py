@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Run the BFS integration test on native AROS x86_64 in QEMU.
 
-The AROS-NX boot ISO is extended by the handler, a Mountlist for a raw BFS
-disk on the first AHCI port, the test program and an S:User-Startup that runs
-it. QEMU emulates the q35 machine that `aros test` boots AROS-NX on. The test program mirrors its result log to the debug console, which
-QEMU writes to a file; the log is verified like the FS-UAE result.
+Boot an upstream AROS CD with a temporary BFS disk on the first AHCI port.
+The guest mirrors the test log to COM1 for the same checks as FS-UAE.
 """
 import argparse
 import hashlib
+import re
 import shutil
 import subprocess  # nosec B404
 import sys
@@ -16,11 +15,14 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from aros_iso import remaster  # noqa: E402
 from ci_runner import stop_process_group, test_inventory, verify_result  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 LOG_PREFIX = "BFS-LOG\t"
 DONE_PREFIX = "BFS-DONE\t"
+# SMP debug output includes a timestamp, task address and CPU number.
+SMP_PREFIX = re.compile(rb"^[0-9a-fA-F]+ 0x[0-9a-fA-F]+ \| [0-9]+ \| ")
 DISK_MIB = 32
 SECTORS_PER_TRACK = 32
 
@@ -76,14 +78,20 @@ def build_iso(base_iso, handler, test_binary, run_dir, profile, filter_name):
     (staging / "BFS0").write_text(MOUNTLIST, encoding="ascii")
     (staging / "User-Startup").write_text(user_startup(profile, filter_name), encoding="ascii")
     iso = run_dir / "bfs-test.iso"
-    run_checked([shutil.which("xorriso"), "-indev", base_iso, "-outdev", iso,
-                 "-map", staging / "bfshandler", "/L/bfshandler",
-                 "-map", staging / "bfs-test", "/C/bfs-test",
-                 "-map", staging / "BFS0", "/Devs/DOSDrivers/BFS0",
-                 "-map", staging / "User-Startup", "/S/User-Startup",
-                 "-boot_image", "any", "replay"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    maps = ["-map", staging / "bfshandler", "/L/bfshandler",
+            "-map", staging / "bfs-test", "/C/bfs-test",
+            "-map", staging / "BFS0", "/Devs/DOSDrivers/BFS0",
+            "-map", staging / "User-Startup", "/S/User-Startup"]
+    remaster(run_checked, base_iso, iso, staging, maps, serial=True)
     return iso
+
+
+def guest_lines(data):
+    """Only accept complete records from plain or SMP serial output."""
+    for raw in data.split(b"\n")[:-1]:
+        line = SMP_PREFIX.sub(b"", raw, count=1).removesuffix(b"\r")
+        if line.startswith((LOG_PREFIX.encode(), DONE_PREFIX.encode())):
+            yield line.decode("ascii")
 
 
 def wait_for_completion(command, serial, log, timeout):
@@ -94,7 +102,8 @@ def wait_for_completion(command, serial, log, timeout):
                                    shell=False, start_new_session=True)
         try:
             while True:
-                if serial.exists() and DONE_PREFIX.encode() in serial.read_bytes():
+                if serial.exists() and any(line.startswith(DONE_PREFIX)
+                                           for line in guest_lines(serial.read_bytes())):
                     return
                 if process.poll() is not None:
                     raise ValueError("QEMU exited before the test completed")
@@ -108,8 +117,9 @@ def wait_for_completion(command, serial, log, timeout):
 def extract_result(serial, result):
     """Write the mirrored result log and its completion record."""
     log_lines, done = [], None
-    for raw in serial.read_bytes().decode("ascii", errors="replace").splitlines():
-        line = raw.rstrip("\r")
+    for line in guest_lines(serial.read_bytes()):
+        if done is not None:
+            raise ValueError("unexpected guest output after completion")
         if line.startswith(LOG_PREFIX):
             log_lines.append(line[len(LOG_PREFIX):])
         elif line.startswith(DONE_PREFIX):
