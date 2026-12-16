@@ -68,19 +68,20 @@ jobs:
   linux-build:
     name: Debian 12 Host Build
     runs-on: ubuntu-24.04
-    container:
-      image: debian@sha256:6ebd97fa83deb272194a2cf015b3d26a4d538e9ad3a7a79d544c8af5b0a01443
+    env:
+      DEBIAN_IMAGE: library/debian@sha256:6ebd97fa83deb272194a2cf015b3d26a4d538e9ad3a7a79d544c8af5b0a01443
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install pinned-container build dependencies
+      - name: Build host core, tools, and tests in Debian 12
         shell: bash
         run: |
           set -euo pipefail
+          image=$(tools/pull-ci-image.sh "$DEBIAN_IMAGE")
+          docker run --rm --pull=never -i -v "$GITHUB_WORKSPACE:/src" -w /src "$image" bash -seu <<'BUILD'
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends build-essential clang python3
-      - name: Build host core, tools, and tests
-        shell: bash
-        run: make tools host-test conformance-test HOST_CC=gcc
+          make tools host-test conformance-test HOST_CC=gcc
+          BUILD
 
   morphos-build:
     name: MorphOS Cross Build
@@ -211,8 +212,8 @@ jobs:
           tools/install-lha.sh "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-          docker pull "$AMIGA_GCC_IMAGE"
-          container=$(docker create "$AMIGA_GCC_IMAGE")
+          image=$(tools/pull-ci-image.sh "$AMIGA_GCC_IMAGE")
+          container=$(docker create --pull=never "$image")
           trap 'docker rm -f "$container" >/dev/null 2>&1' EXIT
           docker cp "$container:/opt/amiga" "$RUNNER_TEMP/amiga"
           echo "$RUNNER_TEMP/amiga/bin" >> "$GITHUB_PATH"
