@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/metaneutrons/BFS/compare/v0.4.0...v0.4.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **snapshot:** decode CLI metadata and validate names ([#151](https://github.com/metaneutrons/BFS/issues/151)) ([49ed5cf](https://github.com/metaneutrons/BFS/commit/49ed5cf2af9cb1252ed552da1d064a0e2891bbb0))
+
 ## [0.4.0](https://github.com/metaneutrons/BFS/compare/v0.3.0...v0.4.0) (2026-12-08)
 
 
