@@ -3591,7 +3591,7 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
     }
     case BFS_ACTION_SNAPSHOT_LIST: {
         /* dp_Arg1 = buffer (APTR), dp_Arg2 = bufsize, dp_Arg3 = last_id (0=start)
-         * Returns: DOSTRUE + name\0 + big-endian id + big-endian timestamp
+         * Returns: DOSTRUE + name\0 + big-endian id + reserved zero word
          *          DOSFALSE when no more entries
          *          dp_Res2 = next last_id */
         char *outbuf = (char *)pkt->dp_Arg1;
@@ -3620,14 +3620,14 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
 
         uint32_t id = sn.found_id;
         bfs_snapshot_record_t rec = sn.rec;
-        /* Format: "name  (id N, day DDDD)\n" */
         char *p = outbuf;
         int nlen = 0; while (nlen < 32 && rec.name[nlen]) nlen++;
         memcpy(p, rec.name, nlen); p += nlen;
         *p++ = 0; /* null-terminate name */
-        /* Store id and timestamp after the name for the tool to parse */
+        /* Keep the trailing word for existing packet consumers. Snapshot
+         * records do not contain a creation date. */
         bfs_store_be32(p, id); p += 4;
-        bfs_store_be32(p, bfs_be32(rec.timestamp)); p += 4;
+        bfs_store_be32(p, 0); p += 4;
 
         res1 = DOSTRUE;
         res2 = (LONG)id; /* next last_id */
