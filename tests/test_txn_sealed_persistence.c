@@ -1353,6 +1353,20 @@ static bool check_publication(sf_fixture_t *f, uint32_t ino, uint64_t before,
                 bfs_file_read(&file, data, sizeof(data)) == 3 &&
                 memcmp(data, "new", 3) == 0;
     }
+    if (bfs_fs_unmount(fs) != BFS_OK || !valid) return false;
+    if (!report.leaked_blocks) return true;
+
+    /* Only after observing the unmodified cut image, repair this disposable
+     * copy. The next iteration restores the independent durable baseline. */
+    uint32_t leaked = report.leaked_blocks;
+    sf_reset_trace_and_faults(dev);
+    if (bfs_fs_mount(fs, &dev->bio) != BFS_OK) return false;
+    valid = bfs_fs_check(fs, true, &report) == BFS_OK &&
+            report.repaired_blocks == leaked;
+    if (bfs_fs_unmount(fs) != BFS_OK || !valid) return false;
+    sf_power_cut(dev);
+    if (bfs_fs_mount_readonly(fs, &dev->bio) != BFS_OK) return false;
+    valid = sf_check_clean(fs) && sf_check_file_data(fs, f);
     return bfs_fs_unmount(fs) == BFS_OK && valid;
 }
 
