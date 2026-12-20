@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/metaneutrons/BFS/compare/v0.4.1...v0.5.0) (2026-12-20)
+
+
+### Features
+
+* harden commit recovery, bound Amiga checks and improve snapshot and FUSE access ([#153](https://github.com/metaneutrons/BFS/issues/153)) ([a9913e5](https://github.com/metaneutrons/BFS/commit/a9913e519d5974e3bd1eec48cf2f197a0985a332))
+
 ## [0.4.1](https://github.com/metaneutrons/BFS/compare/v0.4.0...v0.4.1) (2026-12-16)
 
 
