@@ -88,7 +88,14 @@ bfs_err_t bfs_txn_write_sb(bfs_txn_t *txn)
     if (!txn || !txn->active || !txn->bio) return BFS_ERR_INVAL;
     uint64_t next_id = bfs_be64(txn->sb_new.txn_id);
     if (next_id == UINT64_MAX) return BFS_ERR_NOSPC;
-    bfs_err_t err = bfs_sb_write(txn->bio, &txn->sb_new);
+    /* Every publication (including each reclaim pass) is a two-barrier
+     * protocol. A failed second sync may persist only the new superblock.
+     * Drain private cache images before the first device barrier. */
+    bfs_err_t err = bfs_bio_flush_deferred(txn->bio);
+    if (err != BFS_OK) return err;
+    err = bfs_bio_sync(txn->bio);
+    if (err != BFS_OK) return err;
+    err = bfs_sb_write(txn->bio, &txn->sb_new);
     if (err != BFS_OK) return err;
 #ifdef BFS_PERF_PROBE
     bfs_perf_probe_counters.superblock_publications++;
@@ -320,20 +327,6 @@ static bfs_err_t txn_commit_working(bfs_fs_t *fs)
             bfs_freespace_restore_data_runs(&fs->freespace, &runs_undo);
             return err;
         }
-        /* Deferred nodes of the transaction must precede its superblock. */
-        err = bfs_bio_flush_deferred(fs->bio);
-        if (err != BFS_OK) return err;
-    } else {
-        /* Durable graph before publish: an unsuccessful later flush may
-         * persist only the new SB. It must never expose a missing leaf or
-         * COW/data node. Keep allocation frozen across both barriers. */
-        err = bfs_bio_flush_deferred(fs->bio);
-        if (err != BFS_OK) return err;
-        err = bfs_bio_sync(fs->bio);
-        if (err != BFS_OK) return err;
-#ifdef BFS_PERF_PROBE
-        bfs_perf_probe_counters.sealed_metadata_fences++;
-#endif
     }
 
     /* Update superblock with current tree roots */
@@ -356,9 +349,10 @@ static bfs_err_t txn_commit_working(bfs_fs_t *fs)
         fs->pending_count = 0;
         fs->freespace.allocation_frozen = false;
 #ifdef BFS_PERF_PROBE
+        bfs_perf_probe_counters.sealed_metadata_fences++;
         bfs_perf_probe_counters.sealed_commits++;
 #endif
-        return bfs_bio_sync(fs->bio);
+        return BFS_OK;
     }
 
     /* Process pending frees: Use a local buffer to avoid overwriting while processing */
@@ -395,9 +389,6 @@ static bfs_err_t txn_commit_working(bfs_fs_t *fs)
         err = bfs_freespace_settle_reserve(&fs->freespace);
         if (err != BFS_OK) return err;
 
-        err = bfs_bio_flush_deferred(fs->bio);
-        if (err != BFS_OK) return err;
-
         /* Final commit of free tree changes */
         bfs_txn_set_free_root(&fs->txn, fs->freespace.tree.root);
         bfs_txn_set_free_blocks(&fs->txn, fs->freespace.total_free);
@@ -410,8 +401,8 @@ static bfs_err_t txn_commit_working(bfs_fs_t *fs)
 
     if (fs->pending_count > 0) return BFS_ERR_AGAIN;
 
-    update_tree_txns(fs);
-    return bfs_bio_sync(fs->bio);
+    /* The final superblock write already completed its device sync. */
+    return BFS_OK;
 }
 
 bfs_err_t bfs_txn_commit(bfs_fs_t *fs)

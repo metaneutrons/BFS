@@ -7,6 +7,8 @@
 
 #include "test_harness.h"
 #include "bfs_file.h"
+#include "bfs_snapshot.h"
+#include "bfs_cache.h"
 #include "bfs_fsck.h"
 #include "bfs_superblock.h"
 
@@ -1033,7 +1035,7 @@ static void test_natural_sealed_commit_and_remount(void)
     TEST_ASSERT(!trace.trace_overflow);
     TEST_ASSERT_EQ(trace.writes, 2);
     TEST_ASSERT(trace.reads > 0);
-    TEST_ASSERT_EQ(trace.syncs, 3);
+    TEST_ASSERT_EQ(trace.syncs, 2);
     TEST_ASSERT_EQ(trace.sealed_metadata_syncs, 1);
     TEST_ASSERT_EQ(trace.frozen_sb_syncs, 1);
     TEST_ASSERT_EQ(target, 0);
@@ -1306,8 +1308,203 @@ static void test_ordered_preflush_failure_is_retryable(void)
     sf_bio_destroy(&fixture.device);
 }
 
+/* A fragmented free tree and a live snapshot both disable sealing. Keep
+ * the setup outside the fault loop and replay the same durable baseline. */
+static bool fragment_free_tree(bfs_fs_t *fs)
+{
+    uint32_t ids[1240];
+    bfs_file_t file;
+    for (unsigned i = 0; i < 1240; i++) {
+        char name[16];
+        int len = snprintf(name, sizeof(name), "file%04u", i);
+        if (bfs_fs_create_file(fs, BFS_ROOT_INO, name, len, &ids[i]) != BFS_OK ||
+            bfs_file_open(&file, fs, ids[i]) != BFS_OK ||
+            bfs_file_write(&file, "x", 1) != 1) return false;
+    }
+    if (bfs_fs_sync(fs) != BFS_OK) return false;
+    for (unsigned i = 0; i < 1240; i += 2)
+        if (bfs_file_open(&file, fs, ids[i]) != BFS_OK ||
+            bfs_file_truncate(&file, 0) != BFS_OK) return false;
+    return bfs_fs_sync(fs) == BFS_OK && fs->freespace.tree.height > 1;
+}
+
+static bool check_publication(sf_fixture_t *f, uint32_t ino, uint64_t before,
+                              bool success)
+{
+    bfs_fs_t *fs = &f->fs;
+    sf_bio_t *dev = &f->device;
+    sf_power_cut(dev);
+    if (bfs_fs_mount_readonly(fs, &dev->bio) != BFS_OK) return false;
+    bfs_fsck_report_t report;
+    bool valid = bfs_fs_check(fs, false, &report) == BFS_OK &&
+                 !report.errors && (!success || !report.leaked_blocks) &&
+                 sf_check_file_data(fs, f);
+    uint32_t found, type;
+    bfs_err_t err = bfs_dir_lookup(&fs->dir_tree, BFS_ROOT_INO, "second", 6,
+                                   &found, &type);
+    uint64_t selected = bfs_be64(fs->txn.sb.txn_id);
+    if (selected == before) {
+        valid = valid && !success && err == BFS_ERR_NOTFOUND;
+    } else {
+        bfs_file_t file;
+        char data[3];
+        valid = valid && selected > before && err == BFS_OK && found == ino &&
+                bfs_file_open(&file, fs, ino) == BFS_OK &&
+                bfs_file_read(&file, data, sizeof(data)) == 3 &&
+                memcmp(data, "new", 3) == 0;
+    }
+    return bfs_fs_unmount(fs) == BFS_OK && valid;
+}
+
+static void exercise_publications(uint32_t options, bool snapshot, bool cached)
+{
+    sf_fixture_t f;
+    TEST_ASSERT(sf_fixture_init(&f, options, false));
+    TEST_ASSERT_EQ(bfs_fs_sync(&f.fs), BFS_OK);
+    if (snapshot) {
+        TEST_ASSERT_EQ(bfs_snapshot_create(&f.fs, "baseline"), BFS_OK);
+    } else if (!(options & BFS_OPT_SNAPSHOTS)) {
+        TEST_ASSERT(fragment_free_tree(&f.fs));
+    }
+    TEST_ASSERT(sf_check_clean(&f.fs));
+    uint64_t before = bfs_be64(f.fs.txn.sb.txn_id);
+    bfs_fs_abandon(&f.fs);
+    f.mounted = false;
+    sf_bio_t *dev = &f.device;
+    uint8_t *baseline = malloc(dev->storage_bytes);
+    TEST_ASSERT(baseline != NULL);
+    memcpy(baseline, dev->durable_bytes, dev->storage_bytes);
+    uint64_t syncs = 0;
+    for (uint64_t cut = 0; cut <= syncs; cut++) {
+        for (int mode = SF_SYNC_ERROR_DROP; mode <= SF_SYNC_ERROR_PERSIST_FIRST_NON_SB; mode++) {
+            memcpy(dev->durable_bytes, baseline, dev->storage_bytes);
+            sf_power_cut(dev);
+            sf_reset_trace_and_faults(dev);
+            bfs_cache_t cache;
+            if (cached) {
+                TEST_ASSERT_EQ(bfs_cache_init(&cache, &dev->bio, 32), BFS_OK);
+                bfs_cache_set_deferred_node_limit(&cache, 16);
+            }
+            TEST_ASSERT_EQ(bfs_fs_mount(&f.fs, cached ? &cache.bio : &dev->bio), BFS_OK);
+            bfs_file_t file;
+            uint32_t ino;
+            TEST_ASSERT_EQ(bfs_fs_create_file(&f.fs, BFS_ROOT_INO, "second", 6, &ino), BFS_OK);
+            TEST_ASSERT_EQ(bfs_file_open(&file, &f.fs, ino), BFS_OK);
+            TEST_ASSERT_EQ(bfs_file_write(&file, "new", 3), 3);
+            sf_reset_trace_and_faults(dev);
+            sf_arm_sync_failure(dev, cut, (sf_sync_error_mode_t)mode);
+            TEST_ASSERT_EQ(bfs_fs_sync(&f.fs), cut ? BFS_ERR_IO : BFS_OK);
+            TEST_ASSERT_EQ(dev->injected_sync_index, cut);
+            TEST_ASSERT_EQ(dev->sealed_metadata_syncs, 0);
+            if (!cut) {
+                syncs = dev->syncs;
+                TEST_ASSERT(dev->writes <= SF_TRACE_CAP);
+                uint32_t publications = 0;
+                for (uint64_t w = 0; w < dev->writes; ++w)
+                    if (sf_is_superblock_block(dev->write_blocks[w])) publications++;
+                TEST_ASSERT(publications > 0);
+                TEST_ASSERT_EQ(syncs, 2 * publications + !!(options & BFS_OPT_DATA_ORDERED));
+            }
+            bfs_fs_abandon(&f.fs);
+            if (cached) bfs_cache_destroy(&cache);
+            TEST_ASSERT(check_publication(&f, ino, before, cut == 0));
+            if (!cut) break;
+        }
+    }
+    free(baseline);
+    sf_fixture_destroy(&f);
+}
+
+static void test_ordinary_publication_and_reclaim_cuts(void)
+{
+    for (unsigned ordered = 0; ordered < 2; ordered++) {
+        uint32_t flags = ordered ? BFS_OPT_DATA_ORDERED : 0;
+        exercise_publications(flags, false, false);
+        exercise_publications(flags | BFS_OPT_SNAPSHOTS, false, true);
+        exercise_publications(flags, true, false);
+        exercise_publications(flags | BFS_OPT_DATA_CHECKSUMS, true, true);
+    }
+}
+
+/* Stop every write before publication of a new snapshot. The first
+ * superblock is the pre-creation checkpoint. No private increments may
+ * survive the reload, even after several successful refcount writes. */
+static void test_snapshot_creation_write_failures(void)
+{
+    uint64_t last = 0;
+    for (uint64_t cut = 0; cut <= last; ++cut) {
+        sf_fixture_t f;
+        TEST_ASSERT(sf_fixture_init(&f, 0, false));
+        TEST_ASSERT_EQ(bfs_fs_sync(&f.fs), BFS_OK);
+        sf_reset_trace_and_faults(&f.device);
+        sf_arm_write_failure(&f.device, cut, 0);
+        bfs_err_t err = bfs_snapshot_create(&f.fs, "rollback");
+        if (!cut) {
+            TEST_ASSERT_EQ(err, BFS_OK);
+            TEST_ASSERT(!f.device.trace_overflow);
+            unsigned publications = 0;
+            for (uint64_t i = 0; i < f.device.writes; ++i) {
+                if (sf_is_superblock_block(f.device.write_blocks[i]) && ++publications == 2) {
+                    last = i + 1;
+                    break;
+                }
+            }
+            TEST_ASSERT(last > 4);
+        } else {
+            TEST_ASSERT_EQ(f.device.injected_write_index, cut);
+            TEST_ASSERT_EQ(err, BFS_ERR_IO);
+            TEST_ASSERT_EQ(bfs_snapshot_find_by_name(&f.fs, "rollback", NULL, NULL),
+                           BFS_ERR_NOTFOUND);
+            TEST_ASSERT(sf_check_file_data(&f.fs, &f));
+            TEST_ASSERT(sf_check_clean(&f.fs));
+            TEST_ASSERT_EQ(bfs_snapshot_create(&f.fs, "retry"), BFS_OK);
+            TEST_ASSERT(sf_check_clean(&f.fs));
+        }
+        sf_fixture_destroy(&f);
+    }
+}
+
+/* A new medium can be unformatted after an interrupted format. Once
+ * mount accepts a generation, all three initial trees must be readable. */
+static void test_initial_format_cuts(void)
+{
+    uint64_t syncs = 0;
+    for (uint64_t cut = 0; cut <= syncs; cut++) {
+        for (int mode = SF_SYNC_ERROR_DROP; mode <= SF_SYNC_ERROR_PERSIST_FIRST_NON_SB; mode++) {
+            sf_bio_t dev;
+            TEST_ASSERT(sf_bio_init(&dev));
+            sf_arm_sync_failure(&dev, cut, (sf_sync_error_mode_t)mode);
+            TEST_ASSERT_EQ(bfs_fs_format(&dev.bio, "New", 0), cut ? BFS_ERR_IO : BFS_OK);
+            TEST_ASSERT_EQ(dev.injected_sync_index, cut);
+            if (!cut) {
+                syncs = dev.syncs;
+                TEST_ASSERT(syncs >= 3);
+            }
+            sf_power_cut(&dev);
+            bfs_fs_t fs;
+            bfs_err_t mount = bfs_fs_mount_readonly(&fs, &dev.bio);
+            bool published = !cut || cut > 2 ||
+                (cut == 2 && (mode == SF_SYNC_ERROR_PERSIST_ALL ||
+                              mode == SF_SYNC_ERROR_PERSIST_SB_ONLY));
+            if (published) {
+                TEST_ASSERT_EQ(mount, BFS_OK);
+                TEST_ASSERT(sf_check_clean(&fs));
+                TEST_ASSERT_EQ(bfs_fs_unmount(&fs), BFS_OK);
+            } else {
+                TEST_ASSERT(cut && cut <= 2);
+                TEST_ASSERT_EQ(mount, BFS_ERR_CORRUPT);
+            }
+            sf_bio_destroy(&dev);
+            if (!cut) break;
+        }
+    }
+}
+
 TEST_SUITE_BEGIN("Sealed transaction buffered persistence cuts")
     TEST_RUN(test_natural_sealed_commit_and_remount);
+    TEST_RUN(test_ordinary_publication_and_reclaim_cuts);
+    TEST_RUN(test_snapshot_creation_write_failures);
+    TEST_RUN(test_initial_format_cuts);
     TEST_RUN(test_every_read_cut_and_beyond_end);
     TEST_RUN(test_every_write_cut_and_beyond_end);
     TEST_RUN(test_every_sync_cut_with_both_persistence_outcomes);

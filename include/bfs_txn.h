@@ -42,7 +42,7 @@ void bfs_txn_set_free_root(bfs_txn_t *txn, bfs_blk_t root);
 void bfs_txn_set_free_blocks(bfs_txn_t *txn, uint32_t count);
 void bfs_txn_set_inode_root(bfs_txn_t *txn, bfs_blk_t root);
 
-/* Low-level: write the working superblock (the durable-commit primitive). */
+/* Drain deferred images and fence the graph, then write and sync the working SB. */
 bfs_err_t bfs_txn_write_sb(bfs_txn_t *txn);
 
 /* The single full-filesystem commit boundary (defined in txn.c): seal eligible

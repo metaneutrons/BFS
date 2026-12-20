@@ -226,10 +226,11 @@ static bfs_err_t fs_validate_root(bfs_fs_t *fs)
         return BFS_ERR_CORRUPT;
     uint32_t ino = 0, type = 0;
     bfs_inode_t inode;
+    /* The mandatory root is structural. A bootstrap-only superblock
+     * left by interrupted formatting must not look like a missing file. */
     bfs_err_t err = bfs_dir_lookup(&fs->dir_tree, 0, "/", 1, &ino, &type);
-    if (err != BFS_OK) return err;
-    err = bfs_inode_read(&fs->inode_tree, BFS_ROOT_INO, &inode);
-    if (err != BFS_OK) return err;
+    if (err == BFS_OK) err = bfs_inode_read(&fs->inode_tree, BFS_ROOT_INO, &inode);
+    if (err != BFS_OK) return err == BFS_ERR_NOTFOUND ? BFS_ERR_CORRUPT : err;
     return ino == BFS_ROOT_INO && type == BFS_INODE_DIR &&
            bfs_be32(inode.type) == BFS_INODE_DIR ? BFS_OK : BFS_ERR_CORRUPT;
 }
