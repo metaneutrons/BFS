@@ -21,12 +21,18 @@ typedef ULONG bfs_cli_uword_t;
 
 #define BFS_NAME_BSTR_MAX 34
 #define BFS_SNAPSHOT_ENTRY_META_OFFSET 260
+#define BFS_CLI_OUTPUT_FAILURE 21
+#define BFS_CLI_MUTATION_OUTPUT_FAILURE 22
 
 typedef struct {
     UBYTE storage[BFS_NAME_BSTR_MAX + 3];
 } bfs_bstr_t;
 
 void bfs_put(const char *text);
+void bfs_output_reset(void);
+int bfs_output_failed(void);
+void bfs_note_mutation_completed(void);
+int bfs_mutation_completed(void);
 void bfs_putnum(LONG value);
 void bfs_putu64(unsigned long long value, int width);
 void bfs_putpad(const char *text, int width);

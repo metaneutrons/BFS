@@ -8,6 +8,9 @@
 #include "../include/bfs_dos_name.h"
 #include "../include/bfs_types.h"
 
+static int output_failed;
+static int mutation_completed;
+
 static int text_length(const char *text)
 {
     int length = 0;
@@ -17,7 +20,30 @@ static int text_length(const char *text)
 
 void bfs_put(const char *text)
 {
-    Write(Output(), (APTR)text, text_length(text));
+    int length = text_length(text);
+    if (output_failed) return;
+    if (Write(Output(), (APTR)text, length) != length) output_failed = 1;
+}
+
+void bfs_output_reset(void)
+{
+    output_failed = 0;
+    mutation_completed = 0;
+}
+
+int bfs_output_failed(void)
+{
+    return output_failed;
+}
+
+void bfs_note_mutation_completed(void)
+{
+    mutation_completed = 1;
+}
+
+int bfs_mutation_completed(void)
+{
+    return mutation_completed;
 }
 
 void bfs_putnum(LONG value)

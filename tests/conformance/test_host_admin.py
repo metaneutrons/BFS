@@ -1,6 +1,8 @@
 """Command-line contract of the POSIX administration command build/host/bfs."""
 
 from pathlib import Path
+import fcntl
+import os
 import subprocess  # nosec B404 - the local test executable is invoked without a shell
 import tempfile
 import unittest
@@ -8,7 +10,7 @@ import zlib
 
 
 ROOT = Path(__file__).resolve().parents[2]
-BFS = ROOT / "build" / "host" / "bfs"
+BFS = Path(os.environ.get("BFS_TEST_EXECUTABLE", ROOT / "build" / "host" / "bfs"))
 IMAGE_BYTES = 16 * 1024 * 1024
 SUPERBLOCK_CRC_OFFSET = 236
 
@@ -16,6 +18,12 @@ SUPERBLOCK_CRC_OFFSET = 236
 def run(*arguments):
     return subprocess.run([str(BFS), *arguments], capture_output=True, text=True,
                           check=False)  # nosec B603
+
+
+def run_with_unwritable_stdout(*arguments):
+    with open(os.devnull, "rb", buffering=0) as output:
+        return subprocess.run([str(BFS), *arguments], stdout=output, stderr=subprocess.PIPE,
+                              text=True, check=False)  # nosec B603
 
 
 def set_superblock_version(image, version):
@@ -121,6 +129,28 @@ class HostMessagesTest(unittest.TestCase):
         for completed in (duplicate, invalid, missing):
             self.assertNotIn("error -", completed.stderr)
 
+    def test_missing_image_reports_the_open_cause(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for command in ("info", "check"):
+                missing = run(command, str(Path(directory) / "missing.bfs"))
+                self.assertNotEqual(missing.returncode, 0)
+                self.assertIn("does not exist", missing.stderr)
+
+    def test_locked_image_names_the_conflicting_use(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "locked.bfs"
+            with image.open("wb") as output:
+                output.truncate(IMAGE_BYTES)
+            self.assertEqual(run("format", str(image), "--label", "Work").returncode, 0)
+            with image.open("r+b") as held:
+                fcntl.lockf(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    locked = run("info", str(image))
+                finally:
+                    fcntl.lockf(held, fcntl.LOCK_UN)
+        self.assertNotEqual(locked.returncode, 0)
+        self.assertIn("locked by another process", locked.stderr)
+
 
 class HostSnapshotTest(unittest.TestCase):
     def setUp(self):
@@ -168,6 +198,33 @@ class HostSnapshotTest(unittest.TestCase):
         name = "x" * 31
         self.assertEqual(self.snapshot("create", name).returncode, 0)
         self.assertIn(name, self.snapshot("list").stdout)
+
+    def test_read_only_stdout_failure_fails_read_commands(self):
+        commands = (("info", str(self.image)), ("check", str(self.image)),
+                    ("snapshot", "list", str(self.image)))
+        for arguments in commands:
+            with self.subTest(arguments=arguments):
+                result = run_with_unwritable_stdout(*arguments)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn("stdout", result.stderr)
+
+    def test_broken_pipe_reports_the_completed_format(self):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as output:
+            result = subprocess.run([str(BFS), "format", str(self.image), "--label", "Pipe",
+                                     "--force"], stdout=output, stderr=subprocess.PIPE,
+                                    text=True, check=False)  # nosec B603
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("Volume: Pipe", run("info", str(self.image)).stdout)
+
+    def test_read_only_stdout_failure_identifies_a_completed_mutation(self):
+        result = run_with_unwritable_stdout("format", str(self.image), "--label", "Changed",
+                                            "--force")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("filesystem change completed", result.stderr)
+        self.assertIn("before retrying", result.stderr)
+        self.assertIn("Volume: Changed", run("info", str(self.image)).stdout)
 
 
 if __name__ == "__main__":

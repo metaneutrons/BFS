@@ -82,6 +82,7 @@ static int format_inhibited(struct MsgPort *port, const char *drive, bfs_bstr_t 
         return 20;
     }
     if (result) {
+        bfs_note_mutation_completed();
         bfs_put("Format complete.\n");
         return 0;
     }
@@ -123,7 +124,8 @@ int bfs_format_command(const char *drive, const char *name, int force)
         bfs_put(" as \"");
         bfs_put(name);
         bfs_put("\"...\n");
-        result = format_inhibited(port, drive, &bstr);
+        if (bfs_output_failed()) result = 20;
+        else result = format_inhibited(port, drive, &bstr);
     }
     FreeDeviceProc(device);
     return result;

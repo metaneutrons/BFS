@@ -145,6 +145,7 @@ static bool backing_size(int fd, const struct stat *st, uint64_t *size_out)
 #else
     (void)fd;
 #endif
+    errno = ENOTSUP;
     return false;
 }
 
@@ -153,8 +154,9 @@ static bool source_range(int fd, const bfs_posix_bio_options_t *options,
 {
     struct stat st;
     uint64_t backing_bytes;
-    if (fstat(fd, &st) != 0 || !backing_size(fd, &st, &backing_bytes) ||
-        options->byte_offset > backing_bytes) {
+    if (fstat(fd, &st) != 0) return false;
+    if (!backing_size(fd, &st, &backing_bytes)) return false;
+    if (options->byte_offset > backing_bytes) {
         errno = EINVAL;
         return false;
     }
@@ -193,7 +195,9 @@ static bool lock_fd(int fd, bool writable)
         .l_start = 0,
         .l_len = 0,
     };
-    return fcntl(fd, F_SETLK, &lock) == 0;
+    if (fcntl(fd, F_SETLK, &lock) == 0) return true;
+    if (errno == EACCES || errno == EAGAIN) errno = EBUSY;
+    return false;
 }
 
 static void unlock_fd(int fd)
@@ -234,13 +238,17 @@ bfs_bio_t *bfs_posix_bio_open(const char *path, const bfs_posix_bio_options_t *o
     if (fd < 0) return NULL;
     uint64_t selected;
     if (!source_range(fd, options, &selected) || !lock_fd(fd, options->writable)) {
+        int saved_errno = errno;
         (void)POSIX_CLOSE(fd);
+        errno = saved_errno;
         return NULL;
     }
     bfs_bio_t *bio = new_bio(fd, options, selected);
     if (!bio) {
+        int saved_errno = errno;
         unlock_fd(fd);
         (void)POSIX_CLOSE(fd);
+        errno = saved_errno;
     }
     return bio;
 }

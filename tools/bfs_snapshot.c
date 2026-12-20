@@ -100,7 +100,9 @@ static int snapshot_create_or_delete(struct MsgPort *port, const char *operation
                                                    : "Deleting snapshot \"");
     bfs_put(name);
     bfs_put("\"...\n");
+    if (bfs_output_failed()) return 20;
     if (DoPkt(port, action, BFS_CLI_PTR(MKBADDR(bfs_bstr_bytes(&bstr))), 0, 0, 0, 0)) {
+        bfs_note_mutation_completed();
         bfs_put(bfs_equal_nocase(operation, "create") ? "Snapshot created.\n"
                                                        : "Snapshot deleted.\n");
         return 0;
@@ -308,6 +310,7 @@ static int snapshot_mount(struct MsgPort *port, const char *drive,
         PrintFault(IoErr(), DOS_CSTR("bfs"));
         return 20;
     }
+    bfs_note_mutation_completed();
     bfs_put("Mounted snapshot \"");
     bfs_put(name);
     bfs_put("\" from ");
@@ -332,6 +335,7 @@ static int snapshot_unmount(struct MsgPort *port, const char *target,
         PrintFault(IoErr(), DOS_CSTR("bfs"));
         return 20;
     }
+    bfs_note_mutation_completed();
     bfs_put("Unmounted ");
     bfs_put(target);
     bfs_put("\n");
