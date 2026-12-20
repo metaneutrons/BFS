@@ -61,121 +61,213 @@ static uint64_t partition_size_bytes(const amiga_bio_t *ab)
     return ab->total_sectors * (uint64_t)ab->sector_size;
 }
 
-/* One device request for length bytes at block blk. */
-static bfs_err_t amiga_transfer(amiga_bio_t *ab, bool write, bfs_blk_t blk,
-                                ULONG length, APTR data)
+/* Execute a block-relative byte range, splitting it into sector-aligned
+ * requests that respect both MaxTransfer and the DMA mask. */
+static bfs_err_t amiga_transfer_range(amiga_bio_t *ab, bool write,
+                                      uint64_t relative_byte_off,
+                                      uint32_t length, UBYTE *data,
+                                      bfs_amiga_dma_addr_t alignment,
+                                      uint32_t *transferred)
 {
     bfs_bio_t *bio = &ab->base;
     struct IOExtTD *req = ab->request;
+    uint32_t completed = 0;
 
+    if (transferred) *transferred = 0;
     if (write && ab->read_only) return BFS_ERR_UNSUPPORTED;
-    if (bio->block_size == 0 || length == 0 || blk >= bio->block_count) return BFS_ERR_INVAL;
-    uint64_t byte_off = ab->partition_start_byte + (uint64_t)blk * bio->block_size;
-    uint64_t part_end = ab->partition_start_byte + partition_size_bytes(ab);
+    if (!data || bio->block_size == 0 || length == 0 ||
+        ab->sector_size == 0 ||
+        !bfs_amiga_dma_span_valid((bfs_amiga_dma_addr_t)data, length))
+        return BFS_ERR_INVAL;
+
+    uint64_t partition_bytes = partition_size_bytes(ab);
+    if (relative_byte_off > partition_bytes ||
+        length > partition_bytes - relative_byte_off)
+        return BFS_ERR_INVAL;
+    if (relative_byte_off > UINT64_MAX - ab->partition_start_byte)
+        return BFS_ERR_INVAL;
+    uint64_t byte_off = ab->partition_start_byte + relative_byte_off;
     uint64_t io_end = byte_off + length;
-    if (part_end < ab->partition_start_byte || io_end < byte_off ||
-        byte_off < ab->partition_start_byte || io_end > part_end)
-        return BFS_ERR_INVAL;
-    if (ab->access_mode == ACCESS_STD && (byte_off >> 32) != 0)
+    uint64_t part_end = ab->partition_start_byte + partition_bytes;
+    if (io_end < byte_off || part_end < ab->partition_start_byte ||
+        io_end > part_end ||
+        (ab->access_mode == ACCESS_STD && io_end > (1ULL << 32)))
         return BFS_ERR_INVAL;
 
-    if (write)
-        req->iotd_Req.io_Command = (ab->access_mode == ACCESS_NSD) ? NSCMD_TD_WRITE64 :
-                                   (ab->access_mode == ACCESS_TD64) ? TD_WRITE64 : CMD_WRITE;
-    else
-        req->iotd_Req.io_Command = (ab->access_mode == ACCESS_NSD) ? NSCMD_TD_READ64 :
-                                   (ab->access_mode == ACCESS_TD64) ? TD_READ64 : CMD_READ;
-    req->iotd_Req.io_Data = data;
-    req->iotd_Req.io_Length = length;
-    req->iotd_Req.io_Offset = (ULONG)byte_off;
+    while (completed < length) {
+        uint32_t remaining = length - completed;
+        uint32_t request_length = bfs_amiga_dma_next_request(
+            remaining, ab->max_transfer, ab->sector_size, alignment);
+        if (request_length == 0) return BFS_ERR_UNSUPPORTED;
 
-    /* For 64-bit modes, upper 32 bits go into io_Actual */
-    if (ab->access_mode != ACCESS_STD)
-        req->iotd_Req.io_Actual = (ULONG)(byte_off >> 32);
+        UBYTE *request_data = data + completed;
+        bfs_amiga_dma_addr_t request_address =
+            (bfs_amiga_dma_addr_t)request_data;
+        if (ab->mask_present && !bfs_amiga_dma_span_in_mask(
+                ab->mask, request_address, request_length))
+            return BFS_ERR_UNSUPPORTED;
+
+        uint64_t request_byte_off = byte_off + completed;
+
+        if (write)
+            req->iotd_Req.io_Command = (ab->access_mode == ACCESS_NSD) ? NSCMD_TD_WRITE64 :
+                                       (ab->access_mode == ACCESS_TD64) ? TD_WRITE64 : CMD_WRITE;
+        else
+            req->iotd_Req.io_Command = (ab->access_mode == ACCESS_NSD) ? NSCMD_TD_READ64 :
+                                       (ab->access_mode == ACCESS_TD64) ? TD_READ64 : CMD_READ;
+        req->iotd_Req.io_Data = request_data;
+        req->iotd_Req.io_Length = request_length;
+        req->iotd_Req.io_Offset = (ULONG)request_byte_off;
+
+        /* For 64-bit modes, upper 32 bits go into io_Actual. */
+        if (ab->access_mode != ACCESS_STD)
+            req->iotd_Req.io_Actual = (ULONG)(request_byte_off >> 32);
 
 #ifdef BFS_PERF_PROBE
-    BOOL data_io = bfs_perf_probe_data_depth != 0;
-    if (write) {
-        bfs_perf_probe_counters.bio_write_calls++;
-        if (data_io) bfs_perf_probe_counters.data_write_calls++;
-    } else {
-        bfs_perf_probe_counters.bio_read_calls++;
-        if (data_io) bfs_perf_probe_counters.data_read_calls++;
+        BOOL data_io = bfs_perf_probe_data_depth != 0;
+        if (write) {
+            bfs_perf_probe_counters.bio_write_calls++;
+            if (data_io) bfs_perf_probe_counters.data_write_calls++;
+        } else {
+            bfs_perf_probe_counters.bio_read_calls++;
+            if (data_io) bfs_perf_probe_counters.data_read_calls++;
+        }
+        struct EClockVal started = {0};
+        bfs_perf_probe_begin(&started);
+#endif
+        LONG io_error = DoIO((struct IORequest *)req);
+#ifdef BFS_PERF_PROBE
+        bfs_perf_probe_end(write ? BFS_PERF_IO_WRITE : BFS_PERF_IO_READ,
+                           data_io, &started);
+#endif
+        if (io_error || req->iotd_Req.io_Actual != request_length) {
+            if (transferred) *transferred = completed;
+            return BFS_ERR_IO;
+        }
+        completed += request_length;
     }
-    struct EClockVal started = {0};
-    bfs_perf_probe_begin(&started);
-#endif
-    LONG io_error = DoIO((struct IORequest *)req);
-#ifdef BFS_PERF_PROBE
-    bfs_perf_probe_end(write ? BFS_PERF_IO_WRITE : BFS_PERF_IO_READ, data_io, &started);
-#endif
-    if (io_error || req->iotd_Req.io_Actual != length)
-        return BFS_ERR_IO;
+    if (transferred) *transferred = completed;
     return BFS_OK;
 }
 
-static bfs_err_t amiga_read(bfs_bio_t *bio, bfs_blk_t blk, void *buf)
+static bfs_err_t amiga_bounce(amiga_bio_t *ab,
+                              bfs_amiga_dma_addr_t alignment,
+                              UBYTE **buffer_out)
 {
-    return amiga_transfer((amiga_bio_t *)bio, false, blk, bio->block_size, buf);
-}
+    if (!buffer_out || ab->base.block_size == 0) return BFS_ERR_INVAL;
+    *buffer_out = NULL;
+    if (ab->bounce && ab->bounce_size == ab->base.block_size) {
+        *buffer_out = ab->bounce;
+        return BFS_OK;
+    }
 
-static bfs_err_t amiga_write(bfs_bio_t *bio, bfs_blk_t blk, const void *buf)
-{
-    return amiga_transfer((amiga_bio_t *)bio, true, blk, bio->block_size, (APTR)buf);
-}
-
-/* Caller memory may be used for DMA only if the whole range lies inside the
- * device's address mask. The mask's low bits encode the required alignment
- * of the start address; for the last byte only the address range counts. */
-static bool amiga_dma_ok(const amiga_bio_t *ab, const void *buf, ULONG length)
-{
-    bfs_amiga_addr_t start = (bfs_amiga_addr_t)buf;
-    bfs_amiga_addr_t last = start + length - 1u;
-    return ab->mask != 0 && length != 0 && last >= start &&
-           (start & ~ab->mask) == 0 && (last & ~(ab->mask | 0xFu)) == 0;
-}
-
-static UBYTE *amiga_bounce(amiga_bio_t *ab)
-{
-    if (ab->bounce && ab->bounce_size == ab->base.block_size) return ab->bounce;
     bfs_amiga_bio_release(ab);
-    ab->bounce = AllocMem(ab->base.block_size, ab->buf_mem_type);
-    if (ab->bounce) ab->bounce_size = ab->base.block_size;
-    return ab->bounce;
+    const bfs_amiga_dma_addr_t allocator_alignment = 4;
+    uint64_t allocation_size = ab->base.block_size;
+    bool needs_alignment = ab->mask_present && alignment > allocator_alignment;
+    if (needs_alignment) allocation_size += alignment - 1u;
+    if (alignment == 0 || allocation_size > UINT32_MAX)
+        return BFS_ERR_UNSUPPORTED;
+
+    UBYTE *allocation = AllocMem((ULONG)allocation_size, ab->buf_mem_type);
+    if (!allocation) return BFS_ERR_NOMEM;
+
+    bfs_amiga_dma_addr_t raw_address = (bfs_amiga_dma_addr_t)allocation;
+    if (raw_address > (bfs_amiga_dma_addr_t)-1 - allocation_size) {
+        FreeMem(allocation, (ULONG)allocation_size);
+        return BFS_ERR_UNSUPPORTED;
+    }
+    bfs_amiga_dma_addr_t aligned_address = raw_address;
+    if (needs_alignment) {
+        if (raw_address > (bfs_amiga_dma_addr_t)-1 - (alignment - 1u)) {
+            FreeMem(allocation, (ULONG)allocation_size);
+            return BFS_ERR_UNSUPPORTED;
+        }
+        aligned_address = (raw_address + alignment - 1u) & ~(alignment - 1u);
+    }
+
+    bfs_amiga_dma_addr_t allocation_end =
+        raw_address + (bfs_amiga_dma_addr_t)allocation_size;
+    if (aligned_address < raw_address || aligned_address > allocation_end ||
+        ab->base.block_size > allocation_end - aligned_address ||
+        (ab->mask_present && !bfs_amiga_dma_span_in_mask(
+            ab->mask, aligned_address, ab->base.block_size))) {
+        FreeMem(allocation, (ULONG)allocation_size);
+        return BFS_ERR_UNSUPPORTED;
+    }
+
+    ab->bounce = (UBYTE *)aligned_address;
+    ab->bounce_size = ab->base.block_size;
+    ab->bounce_allocation = allocation;
+    ab->bounce_allocation_size = (ULONG)allocation_size;
+    *buffer_out = ab->bounce;
+    return BFS_OK;
 }
 
-/* *done counts the leading blocks whose requests completed. */
+/* *done counts the leading logical blocks whose full contents completed. */
 static bfs_err_t amiga_blocks(bfs_bio_t *bio, bool write, bfs_blk_t blk,
                               uint32_t count, UBYTE *buf, uint32_t *done)
 {
     amiga_bio_t *ab = (amiga_bio_t *)bio;
     const ULONG bs = bio->block_size;
     *done = 0;
-    if (bs == 0 || count > 0xFFFFFFFFu / bs) return BFS_ERR_INVAL;
-    if (!amiga_dma_ok(ab, buf, count * bs)) {
-        UBYTE *bounce = amiga_bounce(ab);
-        if (!bounce) return BFS_ERR_NOMEM;
-        for (uint32_t i = 0; i < count; i++) {
-            UBYTE *user = buf + (size_t)i * bs;
-            if (write) memcpy(bounce, user, bs); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
-            bfs_err_t err = amiga_transfer(ab, write, blk + i, bs, bounce);
-            if (err != BFS_OK) return err;
-            if (!write) memcpy(user, bounce, bs); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
-            *done = i + 1;
-        }
-        return BFS_OK;
+    if (write && ab->read_only) return BFS_ERR_UNSUPPORTED;
+    if (bs == 0 || count == 0 || blk >= bio->block_count ||
+        count > bio->block_count - blk || ab->sector_size == 0 ||
+        (ab->dma_block_size != bs && bs % ab->sector_size != 0) ||
+        (count > 1 && count > 0xFFFFFFFFu / bs) || !buf)
+        return BFS_ERR_INVAL;
+
+    uint32_t total_length = count * bs;
+    bfs_amiga_dma_addr_t caller_address = (bfs_amiga_dma_addr_t)buf;
+    if (!bfs_amiga_dma_span_valid(caller_address, total_length))
+        return BFS_ERR_INVAL;
+
+    bfs_amiga_dma_addr_t alignment = ab->mask_present
+                                         ? bfs_amiga_dma_alignment(ab->mask) : 1;
+    if (bfs_amiga_dma_next_request(total_length, ab->max_transfer,
+                                   ab->sector_size, alignment) == 0)
+        return BFS_ERR_UNSUPPORTED;
+
+    uint64_t relative_byte_off = (uint64_t)blk * bs;
+    bool direct = bfs_amiga_dma_caller_buffer_ok(
+        ab->mask_present, ab->mask, caller_address, total_length);
+    if (direct) {
+        uint32_t transferred = 0;
+        bfs_err_t err = amiga_transfer_range(ab, write, relative_byte_off,
+                                             total_length, buf, alignment,
+                                             &transferred);
+        *done = count == 1 ? (err == BFS_OK ? 1u : 0u) : transferred / bs;
+        return err;
     }
-    uint32_t per_request = ab->max_transfer / bs;
-    if (per_request == 0) per_request = 1;
-    while (*done < count) {
-        uint32_t n = count - *done;
-        if (n > per_request) n = per_request;
-        bfs_err_t err = amiga_transfer(ab, write, blk + *done, n * bs,
-                                       buf + (size_t)*done * bs);
+
+    UBYTE *bounce = NULL;
+    bfs_err_t bounce_err = amiga_bounce(ab, alignment, &bounce);
+    if (bounce_err != BFS_OK) return bounce_err;
+    for (uint32_t i = 0; i < count; i++) {
+        UBYTE *user = buf + (size_t)i * bs;
+        uint32_t transferred = 0;
+        if (write) memcpy(bounce, user, bs); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+        bfs_err_t err = amiga_transfer_range(ab, write,
+                                             relative_byte_off + (uint64_t)i * bs,
+                                             bs, bounce, alignment, &transferred);
         if (err != BFS_OK) return err;
-        *done += n;
+        if (!write) memcpy(user, bounce, bs); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+        *done = i + 1;
     }
     return BFS_OK;
+}
+
+static bfs_err_t amiga_read(bfs_bio_t *bio, bfs_blk_t blk, void *buf)
+{
+    uint32_t done;
+    return amiga_blocks(bio, false, blk, 1, (UBYTE *)buf, &done);
+}
+
+static bfs_err_t amiga_write(bfs_bio_t *bio, bfs_blk_t blk, const void *buf)
+{
+    uint32_t done;
+    return amiga_blocks(bio, true, blk, 1, (UBYTE *)buf, &done);
 }
 
 static bfs_err_t amiga_read_blocks(bfs_bio_t *bio, bfs_blk_t blk, uint32_t count,
@@ -290,6 +382,13 @@ bfs_err_t bfs_amiga_bio_init(amiga_bio_t *ab, struct IOExtTD *request,
         return BFS_ERR_INVAL;
     /* Calculate geometry from MountList environment vector */
     uint32_t sector_size = (uint32_t)env->de_SizeBlock << 2;
+    uint32_t max_transfer = env->de_TableSize >= DE_MAXTRANSFER && env->de_MaxTransfer
+                               ? env->de_MaxTransfer : 0x1FE00;
+    bool mask_present = env->de_TableSize >= DE_MASK;
+    bfs_amiga_dma_addr_t mask = mask_present ? env->de_Mask : 0;
+    if (max_transfer < sector_size ||
+        !bfs_amiga_dma_mask_valid(mask_present, mask))
+        return BFS_ERR_INVAL;
     uint64_t sectors_per_cyl = (uint64_t)env->de_Surfaces * (uint64_t)env->de_BlocksPerTrack;
     if (sectors_per_cyl > UINT64_MAX / sector_size)
         return BFS_ERR_INVAL;
@@ -301,6 +400,7 @@ bfs_err_t bfs_amiga_bio_init(amiga_bio_t *ab, struct IOExtTD *request,
 
     ab->base.ops = &amiga_bio_ops;
     ab->base.block_size = sector_size; /* initial block size = sector size */
+    ab->dma_block_size = 0;
     /* Unrepresentable sector geometry stays inactive until filesystem probing. */
     ab->base.block_count = (total_sectors > UINT32_MAX) ? 0 : (bfs_blk_t)total_sectors;
     ab->request = request;
@@ -310,13 +410,15 @@ bfs_err_t bfs_amiga_bio_init(amiga_bio_t *ab, struct IOExtTD *request,
     ab->total_sectors = total_sectors;
     ab->removable = removable;
     ab->read_only = false;
-    ab->max_transfer = env->de_TableSize >= DE_MAXTRANSFER && env->de_MaxTransfer
-                           ? env->de_MaxTransfer : 0x1FE00;
-    ab->mask = env->de_TableSize >= DE_MASK ? env->de_Mask : 0;
+    ab->max_transfer = max_transfer;
+    ab->mask = mask;
+    ab->mask_present = mask_present;
     ab->buf_mem_type = env->de_TableSize >= DE_BUFMEMTYPE ? env->de_BufMemType
                                                           : MEMF_PUBLIC;
     ab->bounce = NULL;
     ab->bounce_size = 0;
+    ab->bounce_allocation = NULL;
+    ab->bounce_allocation_size = 0;
 
     /* Standard commands are both sufficient and most compatible below 4 GiB. */
     uint64_t partition_end = ab->partition_start_byte + partition_size_bytes(ab);
@@ -331,10 +433,13 @@ bfs_err_t bfs_amiga_bio_init(amiga_bio_t *ab, struct IOExtTD *request,
 
 void bfs_amiga_bio_release(amiga_bio_t *ab)
 {
-    if (!ab || !ab->bounce) return;
-    FreeMem(ab->bounce, ab->bounce_size);
+    if (!ab) return;
+    if (ab->bounce_allocation)
+        FreeMem(ab->bounce_allocation, ab->bounce_allocation_size);
     ab->bounce = NULL;
     ab->bounce_size = 0;
+    ab->bounce_allocation = NULL;
+    ab->bounce_allocation_size = 0;
 }
 
 void bfs_amiga_bio_set_readonly(amiga_bio_t *ab, bool read_only)
@@ -345,13 +450,25 @@ void bfs_amiga_bio_set_readonly(amiga_bio_t *ab, bool read_only)
 bfs_err_t bfs_amiga_bio_set_blocksize(amiga_bio_t *ab, uint32_t fs_block_size)
 {
     if (!ab) return BFS_ERR_INVAL;
-    return bfs_bio_set_geometry(&ab->base, partition_size_bytes(ab), fs_block_size);
+    if (ab->sector_size == 0 || fs_block_size % ab->sector_size != 0)
+        return BFS_ERR_INVAL;
+    bfs_err_t err = bfs_bio_set_geometry(&ab->base, partition_size_bytes(ab),
+                                         fs_block_size);
+    if (err == BFS_OK) ab->dma_block_size = fs_block_size;
+    return err;
 }
 
 bfs_err_t bfs_amiga_bio_probe_superblock(amiga_bio_t *ab, bfs_superblock_t *sb)
 {
     if (!ab || !sb) return BFS_ERR_INVAL;
-    return bfs_sb_probe(&ab->base, partition_size_bytes(ab), sb);
+    ab->dma_block_size = 0;
+    bfs_err_t err = bfs_sb_probe(&ab->base, partition_size_bytes(ab), sb);
+    if (err == BFS_OK) {
+        if (ab->base.block_size % ab->sector_size != 0)
+            return BFS_ERR_INVAL;
+        ab->dma_block_size = ab->base.block_size;
+    }
+    return err;
 }
 
 bool bfs_amiga_bio_format_replaceable(amiga_bio_t *ab)

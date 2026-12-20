@@ -27,7 +27,8 @@ def run_checked(argv):
 CURRENT_VERSION = 3
 
 
-def alter_copy(image, slot, options=False, damaged=False, version=CURRENT_VERSION + 1):
+def alter_copy(image, slot, options=False, damaged=False, version=CURRENT_VERSION + 1,
+               wrong_free_count=False):
     with image.open("r+b") as stream:
         offset = image.stat().st_size // 2 if slot else 0
         stream.seek(offset)
@@ -36,7 +37,11 @@ def alter_copy(image, slot, options=False, damaged=False, version=CURRENT_VERSIO
             raise ValueError("fixture does not contain a current superblock")
         if zlib.crc32(header[:236]) != struct.unpack_from(">I", header, 236)[0]:
             raise ValueError("fixture CRC is invalid before mutation")
-        struct.pack_into(">I", header, 56 if options else 4, 0x80000000 if options else version)
+        if wrong_free_count:
+            free = struct.unpack_from(">I", header, 48)[0]
+            struct.pack_into(">I", header, 48, free - 1)
+        else:
+            struct.pack_into(">I", header, 56 if options else 4, 0x80000000 if options else version)
         if not damaged:
             struct.pack_into(">I", header, 236, zlib.crc32(header[:236]))
         stream.seek(offset)
@@ -213,7 +218,10 @@ def prepare_image(case, clean, slot, options, damaged, format_blank):
             stream.truncate(32 * 1024 * 1024)
     else:
         shutil.copyfile(clean, image)
-    if slot == "both":
+    if slot == "bad-free":
+        for copy in (0, 1):
+            alter_copy(image, copy, wrong_free_count=True)
+    elif slot == "both":
         alter_copy(image, 0, version=2)
         alter_copy(image, 1, version=2)
     elif slot is not None:
@@ -292,6 +300,8 @@ def run_scenario(emulator, args, work, rom, clean, scenario):
     image = prepare_image(case, clean, slot, options, damaged, format_blank)
     before = hashlib.sha256(image.read_bytes()).digest()
     startup = scenario_startup(expected, format_blank, replace_old, snapshot_commands)
+    if slot == "bad-free":
+        startup = "FailAt 21\nC:bfs check DH1: >SYS:check.txt\n"
     probe_arguments = f"{expected} AFTER_FORMAT" if format_blank else str(expected)
     (system / "S/Startup-Sequence").write_text(
         startup + f"C:compatibility-probe {probe_arguments}\n", encoding="ascii")
@@ -299,6 +309,12 @@ def run_scenario(emulator, args, work, rom, clean, scenario):
     if (system / "compatibility.result").read_bytes() != b"PASS\n":
         raise ValueError(f"{name}: guest compatibility probe failed")
     check_format_outputs(name, system, image, before, expected, format_blank, replace_old)
+    if slot == "bad-free":
+        output = (system / "check.txt").read_bytes()
+        if b"Errors: 1 " not in output or not output.endswith(b"ERRORS FOUND\n"):
+            raise ValueError(f"{name}: checker failed to report the contradictory free count")
+        if hashlib.sha256(image.read_bytes()).digest() != before:
+            raise ValueError(f"{name}: read-only check changed the image")
     if snapshot_commands:
         check_snapshot_outputs(name, system)
     print(f"PASS {name}", flush=True)
@@ -331,6 +347,7 @@ def main():
     # with FORCE.
     scenarios = [("format", None, False, False, 0, True, False),
                  ("snapshot-commands", None, False, False, 0, False, True),
+                 ("check-structural-error", "bad-free", False, False, 0, False, False),
                  ("v3", None, False, False, 0, False, False),
                  ("v2", "both", False, False, 0, False, False),
                  ("new-primary", 0, False, False, 4, False, False),

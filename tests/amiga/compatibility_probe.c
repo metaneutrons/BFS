@@ -68,6 +68,13 @@ static BOOL check_format(LONG expected, LONG supported)
         if (!Inhibit("DH1:", DOSFALSE)) ok = FALSE;
     } else {
         ok = ok && !result && message[0] == 0;
+        /* An undersized CHECK packet must leave the caller's words intact. */
+        ULONG words[BFS_CHECK_REPORT_WORDS];
+        memset(words, 0x55, sizeof(words));
+        result = DoPkt(port, BFS_ACTION_CHECK, (LONG)words, sizeof(words) - 1, 0, 0, 0);
+        ok = ok && !result && IoErr() == ERROR_BAD_NUMBER;
+        for (unsigned i = 0; i < BFS_CHECK_REPORT_WORDS; ++i)
+            if (words[i] != 0x55555555UL) ok = FALSE;
         BPTR root = Lock("DH1:", ACCESS_READ);
         if (!root) ok = FALSE;
         else UnLock(root);

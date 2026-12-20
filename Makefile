@@ -319,6 +319,22 @@ $(BUILD_HOST)/bfs: tools/bfs_host.c tools/bfs_host_common.c tools/bfs_host_commo
 		tools/bfs_host.c tools/bfs_host_common.c $(BFS_FUSE_SRC) \
 		$(HOST_POSIX_OBJ) $(HOST_LIB) $(FUSE_LIBS)
 
+# Redirect allocations only in this test build, including the portable core.
+$(BUILD_HOST)/test_check_allocations: tests/test_check_allocations.c $(CORE_SRC) $(EMU_SRC) $(HOST_HEADERS)
+	@mkdir -p $(BUILD_HOST)
+	$(HOST_CC) $(HOST_CFLAGS) -include tests/allocation_faults.h -o $@ $< $(CORE_SRC) $(EMU_SRC)
+
+$(BUILD_HOST)/test_amiga_bio: tests/test_amiga_bio.c src/amiga/amiga_bio.c \
+		src/amiga/amiga_bio.h src/amiga/amiga_dma.h $(wildcard tests/amiga_bio_stubs/*/*.h) \
+		$(HOST_LIB) $(HOST_HEADERS)
+	@mkdir -p $(BUILD_HOST)
+	$(HOST_CC) $(HOST_CFLAGS) -Itests/amiga_bio_stubs -iquote src/amiga \
+		-o $@ $< src/amiga/amiga_bio.c $(HOST_LIB)
+
+$(BUILD_HOST)/test_amiga_dma: tests/test_amiga_dma.c src/amiga/amiga_dma.h tests/test_harness.h
+	@mkdir -p $(BUILD_HOST)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ $<
+
 $(BUILD_HOST)/test_%: tests/test_%.c $(CORE_SRC) $(EMU_SRC) $(HOST_HEADERS)
 	@mkdir -p $(BUILD_HOST)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ $< $(CORE_SRC) $(EMU_SRC)
