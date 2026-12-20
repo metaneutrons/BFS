@@ -21,6 +21,40 @@ static void version_text(char *out, const char *prefix, LONG version, const char
     *out = 0;
 }
 
+/* A caller can reuse its packet immediately after the reply. A subsequent
+ * synchronous packet orders the check for duplicate replies or late writes
+ * without requiring a sleep or a timing assumption. */
+static BOOL check_reply_ownership(struct MsgPort *port)
+{
+    struct MsgPort *reply = CreateMsgPort();
+    if (!reply) return FALSE;
+    struct StandardPacket request;
+    ULONG words[BFS_CHECK_REPORT_WORDS];
+    memset(words, 0x55, sizeof(words));
+    memset(&request, 0, sizeof(request));
+    request.sp_Msg.mn_Node.ln_Name = (char *)&request.sp_Pkt;
+    request.sp_Msg.mn_Length = sizeof(request);
+    request.sp_Pkt.dp_Link = &request.sp_Msg;
+    request.sp_Pkt.dp_Port = reply;
+    request.sp_Pkt.dp_Type = BFS_ACTION_CHECK;
+    request.sp_Pkt.dp_Arg1 = (LONG)words;
+    request.sp_Pkt.dp_Arg2 = sizeof(words) - 1;
+    PutMsg(port, &request.sp_Msg);
+    WaitPort(reply);
+    BOOL ok = GetMsg(reply) == &request.sp_Msg &&
+              request.sp_Pkt.dp_Port == port && !request.sp_Pkt.dp_Res1 &&
+              request.sp_Pkt.dp_Res2 == ERROR_BAD_NUMBER;
+    request.sp_Pkt.dp_Res1 = 123;
+    request.sp_Pkt.dp_Res2 = 456;
+    LONG minimum = DoPkt(port, BFS_ACTION_CHECK_MINIMUM, 0, 0, 0, 0, 0);
+    if (minimum <= 0 || GetMsg(reply) || request.sp_Pkt.dp_Res1 != 123 ||
+        request.sp_Pkt.dp_Res2 != 456) ok = FALSE;
+    for (unsigned i = 0; i < BFS_CHECK_REPORT_WORDS; ++i)
+        if (words[i] != 0x55555555UL) ok = FALSE;
+    DeleteMsgPort(reply);
+    return ok;
+}
+
 /* expected is 0 for a compatible medium, otherwise the version on the
  * medium; supported is the version the driver under test implements. */
 static BOOL check_format(LONG expected, LONG supported)
@@ -68,13 +102,7 @@ static BOOL check_format(LONG expected, LONG supported)
         if (!Inhibit("DH1:", DOSFALSE)) ok = FALSE;
     } else {
         ok = ok && !result && message[0] == 0;
-        /* An undersized CHECK packet must leave the caller's words intact. */
-        ULONG words[BFS_CHECK_REPORT_WORDS];
-        memset(words, 0x55, sizeof(words));
-        result = DoPkt(port, BFS_ACTION_CHECK, (LONG)words, sizeof(words) - 1, 0, 0, 0);
-        ok = ok && !result && IoErr() == ERROR_BAD_NUMBER;
-        for (unsigned i = 0; i < BFS_CHECK_REPORT_WORDS; ++i)
-            if (words[i] != 0x55555555UL) ok = FALSE;
+        if (!check_reply_ownership(port)) ok = FALSE;
         BPTR root = Lock("DH1:", ACCESS_READ);
         if (!root) ok = FALSE;
         else UnLock(root);
