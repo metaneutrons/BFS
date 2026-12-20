@@ -64,9 +64,9 @@ distinct; graph ownership validation belongs to the checker.
 
 | Bit | Name | Behavior |
 | ---: | --- | --- |
-| 0 | `BFS_OPT_DATA_CHECKSUMS` | File writes record a data CRC in extent values or the inline extent, and reads validate nonzero stored CRCs. A stored CRC of zero means no validation, including the rare case where a computed CRC is zero. |
+| 0 | `BFS_OPT_DATA_CHECKSUMS` | File writes record a data CRC in extent values or the inline extent, and reads validate nonzero stored CRCs. A stored CRC of zero means no validation, including the rare case where a computed CRC is zero. The checker reads the block and reports a warning for missing validation. |
 | 1 | `BFS_OPT_SNAPSHOTS` | Recognized legacy option bit. Snapshot presence is determined by `snapshot_tree_root`, not this bit. The current core does not gate snapshot operations on it. |
-| 2 | `BFS_OPT_DATA_ORDERED` | The transaction path requests a block-device sync before publishing a metadata superblock. It depends on the backend honoring that barrier. |
+| 2 | `BFS_OPT_DATA_ORDERED` | The transaction path requests an additional early sync before allocator settlement. All modes synchronize the completed graph before publishing a superblock. It depends on the backend honoring that barrier. |
 
 An unknown set bit is incompatible even if every other superblock field is
 valid. A writer MUST retain the known option word exactly unless it implements

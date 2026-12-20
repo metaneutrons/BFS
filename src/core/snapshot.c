@@ -148,51 +148,17 @@ static bfs_err_t block_vec_push(block_vec_t *v, bfs_blk_t blk)
     return BFS_OK;
 }
 
-typedef enum {
-    SNAP_REF_INC,
-    SNAP_REF_DEC,
-} snap_ref_mode_t;
-
 typedef struct {
     bfs_fs_t *fs;
-    snap_ref_mode_t mode;
-    block_vec_t *rollback;
     bfs_err_t err;
 } snap_ref_ctx_t;
-
-static bfs_err_t snapshot_ref_block(snap_ref_ctx_t *ctx, bfs_blk_t blk)
-{
-    if (blk == BFS_BLK_NULL)
-        return BFS_OK;
-    if (blk >= ctx->fs->bio->block_count)
-        return BFS_ERR_CORRUPT;
-
-    if (ctx->mode == SNAP_REF_INC) {
-        bfs_err_t err = bfs_refcount_inc(&ctx->fs->refcount, blk);
-        if (err != BFS_OK) return err;
-        if (ctx->rollback) {
-            err = block_vec_push(ctx->rollback, blk);
-            if (err != BFS_OK) {
-                bool freed = false;
-                bfs_err_t rollback_err = bfs_refcount_dec(&ctx->fs->refcount,
-                                                          blk, &freed);
-                return rollback_err == BFS_OK ? err : rollback_err;
-            }
-        }
-        return BFS_OK;
-    }
-
-    bool freed = false;
-    bfs_err_t err = bfs_refcount_dec(&ctx->fs->refcount, blk, &freed);
-    if (err != BFS_OK) return err;
-    return freed ? bfs_fs_queue_pending_free(ctx->fs, blk) : BFS_OK;
-}
 
 static void snapshot_ref_node_cb(bfs_blk_t blk, void *ctx)
 {
     snap_ref_ctx_t *rc = (snap_ref_ctx_t *)ctx;
-    if (rc->err == BFS_OK)
-        rc->err = snapshot_ref_block(rc, blk);
+    if (rc->err != BFS_OK || blk == BFS_BLK_NULL) return;
+    rc->err = blk >= rc->fs->bio->block_count ? BFS_ERR_CORRUPT :
+              bfs_refcount_inc(&rc->fs->refcount, blk);
 }
 
 /* Walk a tree's index nodes for refcounting, folding the walk's own read
@@ -218,17 +184,11 @@ static bool snapshot_ref_inode_cb(const void *key, const void *val, void *ctx)
     return rc->err == BFS_OK;
 }
 
-static bfs_err_t snapshot_ref_graph(bfs_fs_t *fs, bfs_btree_t *dir_tree,
-                                    bfs_btree_t *inode_tree,
-                                    snap_ref_mode_t mode,
-                                    block_vec_t *rollback)
+static bfs_err_t snapshot_ref_graph(bfs_fs_t *fs)
 {
-    snap_ref_ctx_t rc = {
-        .fs = fs,
-        .mode = mode,
-        .rollback = rollback,
-        .err = BFS_OK,
-    };
+    snap_ref_ctx_t rc = { .fs = fs, .err = BFS_OK };
+    bfs_btree_t *dir_tree = &fs->dir_tree.tree;
+    bfs_btree_t *inode_tree = &fs->inode_tree;
     /* The walk and the scan read the inode tree directly. Its only caller,
      * bfs_snapshot_create, commits first, which writes every pending inode. */
 
@@ -241,19 +201,6 @@ static bfs_err_t snapshot_ref_graph(bfs_fs_t *fs, bfs_btree_t *dir_tree,
     bfs_err_t scan_err = bfs_btree_scan(inode_tree, NULL,
                                         snapshot_ref_inode_cb, &rc);
     return rc.err != BFS_OK ? rc.err : scan_err;
-}
-
-static bfs_err_t snapshot_rollback_refs(bfs_fs_t *fs, block_vec_t *refs)
-{
-    bfs_err_t result = BFS_OK;
-    while (refs->count > 0) {
-        bool freed = false;
-        bfs_err_t err = bfs_refcount_dec(&fs->refcount,
-                                         refs->items[--refs->count], &freed);
-        if (err != BFS_OK && result == BFS_OK)
-            result = err;
-    }
-    return result;
 }
 
 /* ── Create ────────────────────────────────────────────────── */
@@ -278,7 +225,6 @@ bfs_err_t bfs_snapshot_create_unlocked(bfs_fs_t *fs, const char *name)
     if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
 
     /* Ensure refcount + snapshot trees exist */
-    bool had_snapshots = fs->has_snapshots;
     err = ensure_snapshot_trees(fs);
     if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
 
@@ -303,38 +249,21 @@ bfs_err_t bfs_snapshot_create_unlocked(bfs_fs_t *fs, const char *name)
     if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
     snap_tree.free_sink = bfs_fs_free_sink(fs);
 
-    block_vec_t rollback = {0};
-    err = snapshot_ref_graph(fs, &fs->dir_tree.tree, &fs->inode_tree,
-                             SNAP_REF_INC, &rollback);
-    if (err != BFS_OK) {
-        bfs_err_t rollback_err = snapshot_rollback_refs(fs, &rollback);
-        block_vec_free(&rollback);
-        if (!had_snapshots && rollback_err == BFS_OK &&
-            fs->refcount.tree.root == BFS_BLK_NULL)
-            fs->has_snapshots = false;
-        return snapshot_recover_after_error(
-            fs, rollback_err == BFS_OK ? err : rollback_err);
-    }
-
-    /* Insert into snapshot tree (stored in superblock) */
+    /* The initial commit is our rollback point. All increments and the
+     * insertion below are private COW changes with no intervening commit.
+     * Reload on error instead of retaining a block number for every edge or
+     * attempting further mutations on a failing allocator. */
+    err = snapshot_ref_graph(fs);
+    if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
     uint32_t id = bfs_be32(next_id);
     err = bfs_btree_insert(&snap_tree, &id, &rec);
-    if (err != BFS_OK) {
-        bfs_err_t rollback_err = snapshot_rollback_refs(fs, &rollback);
-        block_vec_free(&rollback);
-        if (!had_snapshots && rollback_err == BFS_OK &&
-            fs->refcount.tree.root == BFS_BLK_NULL)
-            fs->has_snapshots = false;
-        return snapshot_recover_after_error(
-            fs, rollback_err == BFS_OK ? err : rollback_err);
-    }
+    if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
 
     /* Update superblock */
     fs->txn.sb_new.snapshot_tree_root = bfs_be32(snap_tree.root);
     fs->txn.sb_new.refcount_tree_root = bfs_be32(fs->refcount.tree.root);
 
     err = bfs_txn_commit(fs);
-    block_vec_free(&rollback);
     return err == BFS_OK ? BFS_OK : snapshot_recover_after_error(fs, err);
 }
 
@@ -689,7 +618,8 @@ static bool list_scan_cb(const void *key, const void *val, void *ctx)
     return lc->cb(id, r, lc->ctx);
 }
 
-bfs_err_t bfs_snapshot_list_unlocked(bfs_fs_t *fs, bfs_snapshot_list_cb cb, void *ctx)
+static bfs_err_t scan_snapshots(bfs_fs_t *fs, const uint32_t *start,
+                                bfs_snapshot_list_cb cb, void *ctx)
 {
     if (!fs || !fs->mounted || !cb) return BFS_ERR_INVAL;
     if (fs->recovery_error != BFS_OK) return fs->recovery_error;
@@ -703,7 +633,41 @@ bfs_err_t bfs_snapshot_list_unlocked(bfs_fs_t *fs, bfs_snapshot_list_cb cb, void
     if (err != BFS_OK) return err;
 
     list_ctx_t lc = { cb, ctx };
-    return bfs_btree_scan(&snap_tree, NULL, list_scan_cb, &lc);
+    return bfs_btree_scan(&snap_tree, start, list_scan_cb, &lc);
+}
+
+bfs_err_t bfs_snapshot_list_unlocked(bfs_fs_t *fs, bfs_snapshot_list_cb cb, void *ctx)
+{
+    return scan_snapshots(fs, NULL, cb, ctx);
+}
+
+typedef struct {
+    uint32_t id;
+    bfs_snapshot_record_t *record;
+} next_snapshot_t;
+
+static bool take_next(uint32_t id, const bfs_snapshot_record_t *record, void *opaque)
+{
+    next_snapshot_t *next = opaque;
+    next->id = id;
+    *next->record = *record;
+    return false;
+}
+
+bfs_err_t bfs_snapshot_next(bfs_fs_t *fs, uint32_t after, uint32_t *id,
+                            bfs_snapshot_record_t *record)
+{
+    if (!fs || !fs->mounted || !id || !record) return BFS_ERR_INVAL;
+    if (after == UINT32_MAX) return BFS_ERR_NOTFOUND;
+    next_snapshot_t next = { .record = record };
+    uint32_t start = bfs_be32(after + 1);
+    bfs_lock_read(&fs->lock);
+    bfs_err_t err = scan_snapshots(fs, &start, take_next, &next);
+    bfs_lock_unlock(&fs->lock);
+    if (err != BFS_OK) return err;
+    if (next.id == 0) return BFS_ERR_NOTFOUND;
+    *id = next.id;
+    return BFS_OK;
 }
 
 typedef struct {

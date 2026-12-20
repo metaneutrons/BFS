@@ -427,6 +427,7 @@ bfs_err_t bfs_freespace_add(bfs_freespace_t *fs, bfs_blk_t start, uint32_t count
 
 typedef struct {
     uint32_t need;
+    bfs_blk_t stop_before;
     bfs_blk_t found_start;
     uint32_t found_len;
     bfs_blk_t block_count;
@@ -437,6 +438,7 @@ static bool alloc_scan_cb(const void *key, const void *val, void *ctx)
 {
     alloc_scan_ctx_t *sc = (alloc_scan_ctx_t *)ctx;
     uint32_t start = bfs_load_be32(key);
+    if (sc->stop_before && start >= sc->stop_before) return false;
     uint32_t len = bfs_load_be32(val);
 
     if (len == 0 || start == BFS_BLK_NULL || start >= sc->block_count ||
@@ -907,8 +909,9 @@ static bfs_blk_t freespace_alloc_core(bfs_freespace_t *fs, uint32_t count,
         return BFS_BLK_NULL;
     }
 
-    /* If not found, wrap around from beginning */
+    /* Wrap once, stopping at the first key already covered above. */
     if (sc.found_start == BFS_BLK_NULL && *roving > 0) {
+        sc.stop_before = *roving;
         scan_err = bfs_btree_scan(&fs->tree, NULL, alloc_scan_cb, &sc);
         if (scan_err != BFS_OK) {
             fs->in_alloc = false;
@@ -1059,6 +1062,62 @@ static bfs_err_t validate_free_tree_absence(bfs_freespace_t *fs,
     return overlap.overlap ? BFS_ERR_EXISTS : BFS_OK;
 }
 
+/* Prepare both neighbours before modifying either. A zero length denotes
+ * absence. Keep the keys in disk order for the following tree operations. */
+typedef struct {
+    uint32_t left_key, right_key;
+    uint32_t left_len, right_len;
+} free_neighbors_t;
+
+static bfs_err_t free_neighbors(bfs_btree_t *tree, bfs_blk_t start, bfs_blk_t end,
+                                free_neighbors_t *pair)
+{
+    uint32_t length_be;
+    if (start) {
+        uint32_t search = bfs_be32(start - 1);
+        bfs_err_t err = bfs_btree_search_floor(tree, &search, &pair->left_key, &length_be);
+        if (err != BFS_OK && err != BFS_ERR_NOTFOUND) return err;
+        if (err == BFS_OK) {
+            uint32_t key = bfs_be32(pair->left_key);
+            uint32_t length = bfs_be32(length_be);
+            if (key == BFS_BLK_NULL || key >= start || !length || length > start - key)
+                return BFS_ERR_CORRUPT;
+            if (length == start - key) pair->left_len = length;
+        }
+    }
+
+    pair->right_key = bfs_be32(end);
+    bfs_err_t err = bfs_btree_search(tree, &pair->right_key, &length_be);
+    if (err == BFS_ERR_NOTFOUND) return BFS_OK;
+    if (err != BFS_OK) return err;
+    pair->right_len = bfs_be32(length_be);
+    if (!pair->right_len || pair->right_len > tree->bio->block_count - end)
+        return BFS_ERR_CORRUPT;
+    return BFS_OK;
+}
+
+/* The neighbours bound the merged interval within [0, block_count).
+ * Restore the removed right entry if publication on the left fails. */
+static bfs_err_t free_merge(bfs_btree_t *tree, bfs_blk_t start, uint32_t count,
+                            const free_neighbors_t *pair)
+{
+    uint32_t merged = bfs_be32(pair->left_len + count + pair->right_len);
+    if (pair->right_len) {
+        bfs_err_t err = bfs_btree_delete(tree, &pair->right_key);
+        if (err != BFS_OK) return err;
+    }
+    uint32_t key = bfs_be32(start);
+    bfs_err_t err = pair->left_len ?
+        bfs_btree_update(tree, &pair->left_key, &merged) :
+        bfs_btree_insert(tree, &key, &merged);
+    if (err != BFS_OK && pair->right_len) {
+        uint32_t previous = bfs_be32(pair->right_len);
+        bfs_err_t rollback = bfs_btree_insert(tree, &pair->right_key, &previous);
+        if (rollback != BFS_OK) return rollback;
+    }
+    return err;
+}
+
 bfs_err_t bfs_freespace_free(bfs_freespace_t *fs, bfs_blk_t start, uint32_t count)
 {
     bfs_err_t owner_err = fs ? allocator_owner_error(fs) : BFS_OK;
@@ -1094,92 +1153,13 @@ bfs_err_t bfs_freespace_free(bfs_freespace_t *fs, bfs_blk_t start, uint32_t coun
     fs->in_alloc = true;
 
     bfs_err_t err = validate_free_tree_absence(fs, start, count);
-    if (err != BFS_OK) goto fail;
 
-    bool have_left = false;
-    uint32_t left_key = 0, left_len = 0;
-    if (start > 0) {
-        uint32_t left_search = bfs_be32(start - 1);
-        uint32_t left_len_be;
-        err = bfs_btree_search_floor(&fs->tree, &left_search, &left_key,
-                                     &left_len_be);
-        if (err != BFS_OK && err != BFS_ERR_NOTFOUND) goto fail;
-        if (err == BFS_OK) {
-            uint32_t lk = bfs_be32(left_key);
-            left_len = bfs_be32(left_len_be);
-            if (left_len == 0 || lk == BFS_BLK_NULL ||
-                lk >= fs->tree.bio->block_count ||
-                left_len > fs->tree.bio->block_count - lk) {
-                err = BFS_ERR_CORRUPT;
-                goto fail;
-            }
-            have_left = left_len == start - lk;
-        }
-    }
-
-    bool have_right = false;
-    uint32_t right_key = bfs_be32(end), right_len_be = 0, right_len = 0;
-    err = bfs_btree_search(&fs->tree, &right_key, &right_len_be);
-    if (err != BFS_OK && err != BFS_ERR_NOTFOUND) goto fail;
-    if (err == BFS_OK) {
-        right_len = bfs_be32(right_len_be);
-        if (right_len == 0 || end >= fs->tree.bio->block_count ||
-            right_len > fs->tree.bio->block_count - end) {
-            err = BFS_ERR_CORRUPT;
-            goto fail;
-        }
-        have_right = true;
-    }
-
-    uint64_t merged_len = (have_left ? (uint64_t)left_len : 0) + count +
-                          (have_right ? (uint64_t)right_len : 0);
-    if (merged_len > UINT32_MAX) {
-        err = BFS_ERR_CORRUPT;
-        goto fail;
-    }
-
-    if (have_left && have_right) {
-        err = bfs_btree_delete(&fs->tree, &right_key);
-        if (err != BFS_OK) goto fail;
-        uint32_t merged_be = bfs_be32((uint32_t)merged_len);
-        err = bfs_btree_update(&fs->tree, &left_key, &merged_be);
-        if (err != BFS_OK) {
-            bfs_err_t rollback_err = bfs_btree_insert(&fs->tree, &right_key,
-                                                      &right_len_be);
-            if (rollback_err != BFS_OK) err = rollback_err;
-            goto fail;
-        }
-    } else if (have_left) {
-        uint32_t merged_be = bfs_be32((uint32_t)merged_len);
-        err = bfs_btree_update(&fs->tree, &left_key, &merged_be);
-        if (err != BFS_OK) goto fail;
-    } else if (have_right) {
-        err = bfs_btree_delete(&fs->tree, &right_key);
-        if (err != BFS_OK) goto fail;
-        uint32_t ins_key = bfs_be32(start);
-        uint32_t merged_be = bfs_be32((uint32_t)merged_len);
-        err = bfs_btree_insert(&fs->tree, &ins_key, &merged_be);
-        if (err != BFS_OK) {
-            bfs_err_t rollback_err = bfs_btree_insert(&fs->tree, &right_key,
-                                                      &right_len_be);
-            if (rollback_err != BFS_OK) err = rollback_err;
-            goto fail;
-        }
-    } else {
-        uint32_t ins_key = bfs_be32(start);
-        uint32_t ins_val = bfs_be32(count);
-        err = bfs_btree_insert(&fs->tree, &ins_key, &ins_val);
-        if (err != BFS_OK) goto fail;
-    }
-
+    free_neighbors_t pair = {0};
+    if (err == BFS_OK) err = free_neighbors(&fs->tree, start, end, &pair);
+    if (err == BFS_OK) err = free_merge(&fs->tree, start, count, &pair);
     fs->in_alloc = false;
-    fs->total_free += count;
-    fs->last_error = BFS_OK;
-    return BFS_OK;
-
-fail:
+    if (err == BFS_OK) fs->total_free += count;
     fs->last_error = err;
-    fs->in_alloc = false;
     return err;
 }
 

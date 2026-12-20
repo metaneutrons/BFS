@@ -142,6 +142,7 @@ static void test_retained_open_inode_is_checker_visible_until_recovery(void)
 
     /* A read-only check must keep ownership of the retained inode's extents. */
     bfs_fs_abandon(&fs);
+    TEST_ASSERT_EQ(run_bfs_check(false), 0);
     TEST_ASSERT_EQ(bfs_fs_mount(&fs, bio), BFS_OK);
     bfs_inode_t inode;
     TEST_ASSERT_EQ(bfs_inode_read(&fs.inode_tree, ino, &inode), BFS_ERR_NOTFOUND);
@@ -300,8 +301,176 @@ static void test_unreachable_directories_are_reported(void)
     unlink(IMAGE);
 }
 
+static bfs_err_t fail_read(bfs_bio_t *bio, bfs_blk_t block, void *buffer)
+{
+    (void)bio;
+    (void)block;
+    (void)buffer;
+    return BFS_ERR_IO;
+}
+
+static bfs_err_t fail_sync(bfs_bio_t *bio)
+{
+    (void)bio;
+    return BFS_ERR_IO;
+}
+
+static void test_incomplete_scan_and_repair(void)
+{
+    unlink(IMAGE);
+    bfs_bio_t *bio = bio_emu_create(IMAGE, 4096, 1024);
+    TEST_ASSERT(bio != NULL);
+    bfs_fsck_report_t report = { .errors = 99 };
+    TEST_ASSERT_EQ(bfs_check_committed(bio, 128, &report), BFS_ERR_CORRUPT);
+    TEST_ASSERT_EQ(report.errors, 0);
+    TEST_ASSERT_EQ(bfs_fs_format(bio, "Check", 0), BFS_OK);
+    bfs_fs_t fs;
+    TEST_ASSERT_EQ(bfs_fs_mount(&fs, bio), BFS_OK);
+    const bfs_bio_ops_t *original = bio->ops;
+    bfs_bio_ops_t faults = *original;
+    faults.read_block = fail_read;
+    bio->ops = &faults;
+    TEST_ASSERT_EQ(bfs_fs_check(&fs, true, &report), BFS_ERR_IO);
+    TEST_ASSERT_EQ(report.phase, BFS_CHECK_FREE);
+    TEST_ASSERT_EQ(report.block, fs.freespace.tree.root);
+    TEST_ASSERT_EQ(report.errors + report.leaked_blocks + report.repaired_blocks, 0);
+    TEST_ASSERT_EQ(bfs_check_committed(bio, 128, &report), BFS_ERR_IO);
+    bio->ops = original;
+    TEST_ASSERT_EQ(bfs_fs_check(&fs, false, &report), BFS_OK);
+    TEST_ASSERT_EQ(report.leaked_blocks, 0);
+    TEST_ASSERT(bfs_freespace_alloc(&fs.freespace, 1) != BFS_BLK_NULL);
+    TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+    faults = *original;
+    faults.sync = fail_sync;
+    bio->ops = &faults;
+    TEST_ASSERT_EQ(bfs_fs_check(&fs, true, &report), BFS_ERR_IO);
+    TEST_ASSERT_EQ(report.leaked_blocks, 1);
+    TEST_ASSERT_EQ(report.phase, BFS_CHECK_COMMIT);
+    TEST_ASSERT_EQ(report.repaired_blocks, 0);
+    bio->ops = original;
+    bfs_fs_abandon(&fs);
+    bfs_bio_close(bio);
+    unlink(IMAGE);
+}
+
+static void test_link_counts_windows_and_free_total(void)
+{
+    unlink(IMAGE);
+    bfs_bio_t *bio = bio_emu_create(IMAGE, 4096, 1024);
+    TEST_ASSERT(bio != NULL);
+    TEST_ASSERT_EQ(bfs_fs_format(bio, "Counts", 0), BFS_OK);
+    bfs_fs_t fs;
+    TEST_ASSERT_EQ(bfs_fs_mount(&fs, bio), BFS_OK);
+    uint32_t ino;
+    TEST_ASSERT_EQ(bfs_fs_create_file(&fs, BFS_ROOT_INO, "a", 1, &ino), BFS_OK);
+    TEST_ASSERT_EQ(bfs_snapshot_create(&fs, "single"), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_make_hardlink(&fs, BFS_ROOT_INO, "b", 1, ino), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+    bfs_fsck_report_t report;
+    TEST_ASSERT_EQ(bfs_check_committed(bio, 126, &report), BFS_OK);
+    TEST_ASSERT_EQ(report.errors + report.warnings, 0);
+    TEST_ASSERT_EQ(bfs_fs_check_windowed(&fs, 1, &report), BFS_ERR_NOMEM);
+    bfs_inode_t inode;
+    TEST_ASSERT_EQ(bfs_inode_read(&fs.inode_tree, ino, &inode), BFS_OK);
+    TEST_ASSERT_EQ(bfs_be32(inode.link_count), 2);
+    for (unsigned links = 1; links <= 3; links += 2) {
+        inode.link_count = bfs_be32(links);
+        TEST_ASSERT_EQ(bfs_inode_write(&fs.inode_tree, ino, &inode), BFS_OK);
+        TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+        TEST_ASSERT_EQ(bfs_fs_check(&fs, true, &report), BFS_ERR_CORRUPT);
+        TEST_ASSERT_EQ(report.repaired_blocks, 0);
+        TEST_ASSERT_EQ(bfs_check_committed(bio, 126, &report), BFS_OK);
+        TEST_ASSERT(report.errors > 0);
+    }
+    inode.link_count = bfs_be32(2);
+    TEST_ASSERT_EQ(bfs_inode_write(&fs.inode_tree, ino, &inode), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+    fs.freespace.total_free--;
+    TEST_ASSERT_EQ(bfs_fs_check_windowed(&fs, 126, &report), BFS_ERR_CORRUPT);
+    fs.freespace.total_free++;
+    TEST_ASSERT_EQ(bfs_fs_check_windowed(&fs, 126, &report), BFS_OK);
+    TEST_ASSERT_EQ(report.errors + report.warnings, 0);
+    TEST_ASSERT_EQ(bfs_fs_unmount(&fs), BFS_OK);
+    bfs_bio_close(bio);
+    unlink(IMAGE);
+}
+
+static void test_zero_checksum_means_unchecked(void)
+{
+    unlink(IMAGE);
+    bfs_bio_t *bio = bio_emu_create(IMAGE, 4096, 1024);
+    TEST_ASSERT(bio != NULL);
+    TEST_ASSERT_EQ(bfs_fs_format(bio, "Zero", BFS_OPT_DATA_CHECKSUMS), BFS_OK);
+    bfs_fs_t fs;
+    TEST_ASSERT_EQ(bfs_fs_mount(&fs, bio), BFS_OK);
+    uint32_t ino;
+    bfs_file_t file;
+    TEST_ASSERT_EQ(bfs_fs_create_file(&fs, BFS_ROOT_INO, "a", 1, &ino), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_open(&file, &fs, ino), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_write(&file, "a", 1), 1);
+    TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+    bfs_inode_t inode;
+    TEST_ASSERT_EQ(bfs_inode_read(&fs.inode_tree, ino, &inode), BFS_OK);
+    TEST_ASSERT(inode.inline_crc32 != 0);
+    inode.inline_crc32 = 0;
+    TEST_ASSERT_EQ(bfs_inode_write(&fs.inode_tree, ino, &inode), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+    bfs_fsck_report_t report;
+    TEST_ASSERT_EQ(bfs_check_committed(bio, 37, &report), BFS_OK);
+    TEST_ASSERT_EQ(report.errors, 0);
+    TEST_ASSERT_EQ(report.warnings, 1);
+    char c;
+    TEST_ASSERT_EQ(bfs_file_open(&file, &fs, ino), BFS_OK);
+    TEST_ASSERT_EQ(bfs_file_read(&file, &c, 1), 1);
+    TEST_ASSERT_EQ(c, 'a');
+    TEST_ASSERT_EQ(bfs_fs_unmount(&fs), BFS_OK);
+    bfs_bio_close(bio);
+    unlink(IMAGE);
+}
+
+static void test_reap_multiple_batches(void)
+{
+    unlink(IMAGE);
+    bfs_bio_t *bio = bio_emu_create(IMAGE, 1024, 4096);
+    TEST_ASSERT(bio != NULL);
+    TEST_ASSERT_EQ(bfs_fs_format(bio, "Reap", 0), BFS_OK);
+    bfs_fs_t fs;
+    TEST_ASSERT_EQ(bfs_fs_mount(&fs, bio), BFS_OK);
+    uint32_t ids[70];
+    for (unsigned i = 0; i < 70; i++) {
+        char name[16];
+        int len = snprintf(name, sizeof(name), "file%u", i);
+        TEST_ASSERT_EQ(bfs_fs_create_file(&fs, BFS_ROOT_INO, name, len, &ids[i]), BFS_OK);
+        if (i % 20 != 0) {
+            uint32_t held;
+            TEST_ASSERT_EQ(bfs_fs_unlink_open_file(&fs, BFS_ROOT_INO, name, len, &held), BFS_OK);
+            TEST_ASSERT_EQ(held, ids[i]);
+        }
+    }
+    TEST_ASSERT_EQ(bfs_fs_unmount(&fs), BFS_OK);
+    bfs_fsck_report_t report;
+    TEST_ASSERT_EQ(bfs_check_committed(bio, 509, &report), BFS_OK);
+    TEST_ASSERT_EQ(report.errors, 0);
+    TEST_ASSERT_EQ(bfs_fs_mount(&fs, bio), BFS_OK);
+    for (unsigned i = 0; i < 70; i++) {
+        bfs_inode_t inode;
+        if (i % 20 != 0)
+            TEST_ASSERT_EQ(bfs_inode_read_unlinked(&fs.inode_tree, ids[i], &inode),
+                           BFS_ERR_NOTFOUND);
+        else
+            TEST_ASSERT_EQ(bfs_inode_read(&fs.inode_tree, ids[i], &inode), BFS_OK);
+    }
+    TEST_ASSERT_EQ(bfs_fs_unmount(&fs), BFS_OK);
+    bfs_bio_close(bio);
+    unlink(IMAGE);
+}
+
 TEST_SUITE_BEGIN("Filesystem Checker")
     TEST_RUN(test_clean_snapshot_and_readonly_check);
+    TEST_RUN(test_incomplete_scan_and_repair);
+    TEST_RUN(test_link_counts_windows_and_free_total);
+    TEST_RUN(test_zero_checksum_means_unchecked);
+    TEST_RUN(test_reap_multiple_batches);
     TEST_RUN(test_unsupported_format_never_repaired);
     TEST_RUN(test_retained_open_inode_is_checker_visible_until_recovery);
     TEST_RUN(test_canonical_repair_reclaims_only_leaks);

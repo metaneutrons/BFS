@@ -303,8 +303,29 @@ static void test_interrupted_deletion_resume(void) {
     unlink(IMG);
 }
 
+static void test_next_visible_snapshot(void)
+{
+    bfs_fs_t *fs = setup();
+    bfs_snapshot_record_t rec;
+    uint32_t id;
+    TEST_ASSERT_EQ(bfs_snapshot_next(fs, 0, &id, &rec), BFS_ERR_NOTFOUND);
+    TEST_ASSERT_EQ(bfs_snapshot_create(fs, "a"), BFS_OK);
+    TEST_ASSERT_EQ(bfs_snapshot_create(fs, "b"), BFS_OK);
+    TEST_ASSERT_EQ(bfs_snapshot_create(fs, "c"), BFS_OK);
+    TEST_ASSERT_EQ(bfs_snapshot_delete(fs, 2), BFS_OK);
+    TEST_ASSERT_EQ(bfs_snapshot_next(fs, 0, &id, &rec), BFS_OK);
+    TEST_ASSERT_EQ(id, 1);
+    TEST_ASSERT_EQ(bfs_snapshot_next(fs, id, &id, &rec), BFS_OK);
+    TEST_ASSERT_EQ(id, 3);
+    TEST_ASSERT_EQ(rec.name[0], 'c');
+    TEST_ASSERT_EQ(bfs_snapshot_next(fs, id, &id, &rec), BFS_ERR_NOTFOUND);
+    TEST_ASSERT_EQ(bfs_snapshot_next(fs, UINT32_MAX, &id, &rec), BFS_ERR_NOTFOUND);
+    teardown(fs);
+}
+
 TEST_SUITE_BEGIN("Snapshots")
     TEST_RUN(test_create_snapshot);
+    TEST_RUN(test_next_visible_snapshot);
     TEST_RUN(test_snapshot_preserves_data);
     TEST_RUN(test_multiple_snapshots);
     TEST_RUN(test_snapshot_name_validation);

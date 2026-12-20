@@ -1,5 +1,6 @@
 """Contract tests for the independently built conformance infrastructure."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -355,6 +356,18 @@ class ConformanceTests(unittest.TestCase):
             completed = run(str(ORACLE), str(image))
         self.assertEqual(completed.returncode, 3)
         self.assertEqual(json.loads(completed.stdout)["status"], "error")
+
+    def test_v3_zero_crc_is_unverified(self):
+        oracle = load_oracle_module()
+        inode = bytearray(56)
+        put_be32(inode, 12, 4)
+        put_be32(inode, 16, 1)
+        put_be32(inode, 44, oracle.INODE_INLINE_EXTENT)
+        put_be32(inode, 48, 1)
+        geometry = {"options": 1, "block_size": 1024, "block_count": 2}
+        image = bytes(1024) + b"test" + bytes(1020)
+        self.assertEqual(oracle.digest_file(image, geometry, inode),
+                         hashlib.sha256(b"test").hexdigest())
 
     def test_oracle_rejects_corrupted_checksummed_data(self):
         with tempfile.TemporaryDirectory() as temporary:
