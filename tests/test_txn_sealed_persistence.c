@@ -1500,7 +1500,67 @@ static void test_initial_format_cuts(void)
     }
 }
 
+typedef struct {
+    bfs_dir_pos_t pos;
+    unsigned calls;
+    bool unordered;
+} sf_page_t;
+
+static bool sf_take_entry(const char *name, uint8_t len, uint32_t ino,
+                          uint32_t type, const bfs_dir_pos_t *pos, void *ctx)
+{
+    (void)name; (void)len; (void)ino; (void)type;
+    sf_page_t *page = ctx;
+    if (page->calls && (pos->hash < page->pos.hash ||
+        (pos->hash == page->pos.hash && pos->ordinal <= page->pos.ordinal)))
+        page->unordered = true;
+    page->pos = *pos;
+    page->calls++;
+    return false;
+}
+
+/* Model one SHOW result per packet on a committed view. Only the record
+ * and last key survive a request. Count raw reads without a block cache. */
+static void test_committed_snapshot_page_cost(void)
+{
+    sf_bio_t dev;
+    bfs_fs_t fs;
+    const unsigned count = 1000;
+    TEST_ASSERT(sf_bio_init(&dev));
+    TEST_ASSERT_EQ(bfs_fs_format(&dev.bio, "Pages", 0), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_mount(&fs, &dev.bio), BFS_OK);
+    for (unsigned i = 0; i < count; i++) {
+        char name[16];
+        uint32_t ino;
+        int len = snprintf(name, sizeof(name), "file%05u", i);
+        TEST_ASSERT_EQ(bfs_fs_create_file(&fs, BFS_ROOT_INO, name, len, &ino), BFS_OK);
+        if (i % 100 == 99) TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+    }
+    TEST_ASSERT_EQ(bfs_snapshot_create(&fs, "cost"), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_unmount(&fs), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_mount_readonly(&fs, &dev.bio), BFS_OK);
+    bfs_snapshot_record_t record;
+    TEST_ASSERT_EQ(bfs_snapshot_find_by_name(&fs, "cost", NULL, &record), BFS_OK);
+    sf_reset_trace_and_faults(&dev);
+    sf_page_t page = {0};
+    for (unsigned i = 0; i <= count; i++) {
+        bfs_dir_tree_t dir;
+        bfs_btree_t inodes;
+        TEST_ASSERT_EQ(bfs_snapshot_open(&record, fs.bio, bfs_freespace_allocator(&fs.freespace),
+                                         &dir, &inodes), BFS_OK);
+        TEST_ASSERT_EQ(bfs_dir_scan_cursor_pos(&dir, NULL, BFS_ROOT_INO,
+                                               i ? &page.pos : NULL, sf_take_entry, &page), BFS_OK);
+        TEST_ASSERT_EQ(page.calls, i == count ? count : i + 1);
+        TEST_ASSERT(!page.unordered);
+    }
+    /* Leave headroom for changes in tree height, reject rescanning prefixes. */
+    TEST_ASSERT(dev.reads < 10 * count);
+    TEST_ASSERT_EQ(bfs_fs_unmount(&fs), BFS_OK);
+    sf_bio_destroy(&dev);
+}
+
 TEST_SUITE_BEGIN("Sealed transaction buffered persistence cuts")
+    TEST_RUN(test_committed_snapshot_page_cost);
     TEST_RUN(test_natural_sealed_commit_and_remount);
     TEST_RUN(test_ordinary_publication_and_reclaim_cuts);
     TEST_RUN(test_snapshot_creation_write_failures);
