@@ -19,8 +19,10 @@ typedef struct {
     uint32_t repaired_blocks;
     /* Context on operational failure only. A tree walk identifies its root,
      * a direct payload read identifies the data block. Zero means unknown. */
+    // cppcheck-suppress unusedStructMember
     bfs_check_phase_t phase;
     bfs_blk_t block;
+    // cppcheck-suppress unusedStructMember
     uint32_t inode;
 } bfs_fsck_report_t;
 

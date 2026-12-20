@@ -388,6 +388,21 @@ static bool names_equal_folded(const char *a, uint8_t a_len, const char *b, uint
     return true;
 }
 
+static bool record_file_name(check_context_t *check, uint32_t inode_nr)
+{
+    uint32_t byte = inode_nr / 8;
+    uint8_t bit = (uint8_t)(1u << (inode_nr % 8));
+    if (byte < check->seen_bytes && !(check->seen[byte] & bit)) {
+        check->seen[byte] |= bit;
+        return true;
+    }
+    if (!grow_items((void **)&check->extra, check->extra_count,
+                    &check->extra_capacity, sizeof(*check->extra)))
+        return completed(check->state, BFS_ERR_NOMEM);
+    check->extra[check->extra_count++] = inode_nr;
+    return true;
+}
+
 static bool ns_entry_cb(uint32_t parent, const char *name, uint8_t name_len,
                         uint32_t inode_nr, uint32_t entry_type,
                         const bfs_dir_pos_t *pos, void *ctx)
@@ -427,19 +442,8 @@ static bool ns_entry_cb(uint32_t parent, const char *name, uint8_t name_len,
     check_context_t *check = ns->check;
     if (!completed(state, bfs_inode_read(check->inode_tree, inode_nr, &inode))) return false;
     if (bfs_be32(inode.type) != entry_type) check_error(state);
-    if (entry_type != BFS_INODE_DIR) {
-        uint32_t byte = inode_nr / 8;
-        uint8_t bit = (uint8_t)(1u << (inode_nr % 8));
-        if (byte < check->seen_bytes && !(check->seen[byte] & bit)) {
-            check->seen[byte] |= bit;
-        } else {
-            if (!grow_items((void **)&check->extra, check->extra_count,
-                            &check->extra_capacity, sizeof(*check->extra)))
-                return completed(state, BFS_ERR_NOMEM);
-            check->extra[check->extra_count++] = inode_nr;
-        }
-    }
-    if (entry_type == BFS_INODE_DIR && parent != 0)
+    if (entry_type != BFS_INODE_DIR) return record_file_name(check, inode_nr);
+    if (parent != 0)
         return pair_add(ns, &ns->named, inode_nr, parent);
     return true;
 }
@@ -551,6 +555,30 @@ static uint32_t fsck_seen_bytes(uint32_t next_ino)
 /* Check the namespace of one directory tree against its inode tree, mark the
  * extents of every inode, and check that HAS_COMMENT is set exactly for the
  * inodes that own a comment record. */
+static bool check_namespace(namespace_check_t *ns, check_context_t *context,
+                            bfs_dir_tree_t *dir_tree)
+{
+    check_state_t *state = context->state;
+    ns->check = context;
+    static const bfs_dir_walk_ops_t ops = {
+        .entry = ns_entry_cb, .parent_link = ns_parent_cb, .comment = ns_comment_cb,
+    };
+    if (!completed(state, bfs_dir_walk(dir_tree, &ops, ns)) ||
+        state->failure != BFS_OK || ns->failed || context->comments->failed)
+        return false;
+    if (ns->roots != 1) {
+        check_error(state);
+        return true;
+    }
+    check_parent_links(state, ns);
+    check_reachable(state, &ns->named);
+    sort_extra_names(context);
+    context->named_checked = true;
+    context->named = ns->named.items;
+    context->named_count = ns->named.count;
+    return true;
+}
+
 static void mark_inode_payloads(check_state_t *state, bfs_dir_tree_t *dir_tree,
                                 bfs_btree_t *tree)
 {
@@ -558,32 +586,16 @@ static void mark_inode_payloads(check_state_t *state, bfs_dir_tree_t *dir_tree,
     check_context_t context = { .state = state, .inode_tree = tree,
                                 .comments = dir_tree && !state->first ? &comments : NULL };
     namespace_check_t *ns = NULL;
-    if (dir_tree && !state->first) {
+    if (context.comments) {
         checking(state, BFS_CHECK_DIRECTORY, dir_tree->tree.root, 0);
         context.seen_bytes = fsck_seen_bytes(state->fs->next_ino);
         context.seen = calloc(context.seen_bytes, 1);
         ns = calloc(1, sizeof(*ns));
         if (!ns || !context.seen) {
             completed(state, BFS_ERR_NOMEM);
-        } else {
-            ns->check = &context;
-            static const bfs_dir_walk_ops_t ops = {
-                .entry = ns_entry_cb, .parent_link = ns_parent_cb, .comment = ns_comment_cb,
-            };
-            if (!completed(state, bfs_dir_walk(dir_tree, &ops, ns)) ||
-                state->failure != BFS_OK || ns->failed || comments.failed) {
-                goto done;
-            } else if (ns->roots != 1) {
-                check_error(state);
-            } else {
-                check_parent_links(state, ns);
-                check_reachable(state, &ns->named);
-                sort_extra_names(&context);
-                context.named_checked = true;
-                context.named = ns->named.items;
-                context.named_count = ns->named.count;
-            }
+            goto done;
         }
+        if (!check_namespace(ns, &context, dir_tree)) goto done;
     }
     checking(state, BFS_CHECK_INODE, tree->root, 0);
     if (state->failure != BFS_OK ||
@@ -637,7 +649,7 @@ static bool refcount_check_cb(const void *key, const void *value, void *context)
     return true;
 }
 
-static void scan(check_state_t *state)
+static void mark_reserved_blocks(check_state_t *state)
 {
     bfs_fs_t *fs = state->fs;
     const bfs_superblock_t *superblock = &fs->txn.sb;
@@ -656,7 +668,12 @@ static void scan(check_state_t *state)
         const bfs_data_run_t *run = &fs->freespace.data_runs[index];
         if (run->count != 0) mark_range(state, run->next, run->count, 2, false);
     }
+}
 
+static void scan(check_state_t *state)
+{
+    bfs_fs_t *fs = state->fs;
+    mark_reserved_blocks(state);
     checking(state, BFS_CHECK_FREE, fs->freespace.tree.root, 0);
     if (!completed(state, bfs_btree_walk_nodes(&fs->freespace.tree, node_cb, state))) return;
     checking(state, BFS_CHECK_DIRECTORY, fs->dir_tree.tree.root, 0);

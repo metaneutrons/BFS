@@ -737,90 +737,74 @@ static bfs_err_t file_replace_block(bfs_file_t *f, uint32_t file_blk,
     return err;
 }
 
-/* Write exactly one logical fragment. The outer loop alone advances the
- * handle and publishes a short write. All paths here either store or retain
- * the complete fragment, or return an error with no offset change. */
+/* Allocate and initialize a hole before publishing the new mapping. */
+static bfs_err_t file_write_new_fragment(bfs_file_t *f, uint32_t file_blk,
+                                         uint32_t blk_off, const uint8_t *in,
+                                         uint32_t chunk, const file_write_metadata_t *metadata)
+{
+    bfs_fs_t *fs = f->fs;
+    const uint32_t bs = fs->bio->block_size;
+    if (data_alloc_available(fs) <= fs->freespace.global_reserve &&
+        fs->pending_count > BFS_SYNC_THRESHOLD) {
+        bfs_err_t err = file_flush_and_sync(f, metadata);
+        if (err != BFS_OK) return err;
+    }
+    if (data_alloc_available(fs) <= fs->freespace.global_reserve) return BFS_ERR_NOSPC;
+    bfs_blk_t blk = bfs_freespace_alloc_data(&fs->freespace, 1, file_data_goal(f, file_blk));
+    if (blk == BFS_BLK_NULL) return file_alloc_error(&fs->freespace);
+
+    bool defer = blk_off + chunk < bs && file_may_hold(f, blk, true, false);
+    bool held = false;
+    bfs_err_t err = BFS_OK;
+    uint32_t crc = 0;
+    if (defer) err = file_write_held(f, blk, true, in, blk_off, chunk, &held);
+    if (err == BFS_OK && !held) {
+        const uint8_t *data = file_stage_block(fs->scratch, in, bs, blk_off, chunk, true);
+        if (f->extents.data_checksums) crc = bfs_crc32(0, data, bs);
+        err = file_store_block(f, blk, data, defer, true);
+    }
+    if (err == BFS_OK) err = bfs_extent_map_block(&f->extents, file_blk, blk, crc);
+    return err == BFS_OK ? BFS_OK : file_drop_new_block(f, blk, err);
+}
+
+/* The outer loop alone advances the handle and publishes a short write. */
 static bfs_err_t file_write_fragment(bfs_file_t *f, uint32_t file_blk,
                                      uint32_t blk_off, const uint8_t *in,
                                      uint32_t chunk, const file_write_metadata_t *metadata)
 {
     const uint32_t bs = f->fs->bio->block_size;
-    uint8_t *blk_buf = f->fs->scratch;
-    bfs_blk_t disk_blk;
-    bfs_err_t err = bfs_extent_lookup(&f->extents, file_blk, &disk_blk);
-    bool shared_block = false;
-    bool new_mapping = false;
-    bool cow_block = false;
+    bfs_blk_t blk;
+    bfs_err_t err = bfs_extent_lookup(&f->extents, file_blk, &blk);
+    if (err == BFS_ERR_NOTFOUND)
+        return file_write_new_fragment(f, file_blk, blk_off, in, chunk, metadata);
+    if (err != BFS_OK) return err;
 
-    if (err == BFS_ERR_NOTFOUND) {
-        /* Try to reclaim pending frees if needed and worthwhile */
-        if (data_alloc_available(f->fs) <= f->fs->freespace.global_reserve &&
-            f->fs->pending_count > BFS_SYNC_THRESHOLD) {
-            err = file_flush_and_sync(f, metadata);
-            if (err != BFS_OK) return err;
-        }
-        /* Stop data writes when only global reserve remains */
-        if (data_alloc_available(f->fs) <= f->fs->freespace.global_reserve) {
-            return BFS_ERR_NOSPC;
-        }
-        /* Allocate and initialize data before publishing its extent mapping. */
-        disk_blk = bfs_freespace_alloc_data(&f->fs->freespace, 1,
-                                            file_data_goal(f, file_blk));
-        if (disk_blk == BFS_BLK_NULL)
-            return file_alloc_error(&f->fs->freespace);
-        new_mapping = true;
-        if (blk_off + chunk < bs && file_may_hold(f, disk_blk, true, false)) {
-            bool held;
-            err = file_write_held(f, disk_blk, true, in, blk_off, chunk, &held);
-            if (err == BFS_OK && held)
-                err = bfs_extent_map_block(&f->extents, file_blk, disk_blk, 0);
-            if (err != BFS_OK)
-                return file_drop_new_block(f, disk_blk, err);
-            if (held) return BFS_OK;
-        }
-    } else if (err != BFS_OK) {
-        return err;
-    } else {
-        if (f->fs->has_snapshots) {
-            uint32_t refcount;
-            err = bfs_refcount_get_checked(&f->fs->refcount, disk_blk, &refcount);
-            if (err != BFS_OK)
-                return err;
-            shared_block = refcount > 1;
-        }
-        cow_block = shared_block || f->extents.data_checksums;
-        if (file_may_hold(f, disk_blk, false, cow_block)) {
-            /* A write that completes the block writes it back now. */
-            bool held;
-            err = file_write_held(f, disk_blk, false, in, blk_off, chunk, &held);
-            if (err == BFS_OK && held && blk_off + chunk == bs)
-                err = file_data_bio_write_back(f->fs->bio, disk_blk);
-            if (err != BFS_OK) return err;
-            if (held) return BFS_OK;
-        }
-        if (blk_off != 0 || chunk < bs) {
-            /* Verify retained data before calculating a replacement CRC. */
-            err = file_read_checked_block(f, file_blk, disk_blk, blk_buf);
-            if (err != BFS_OK) return err;
-        }
+    bool cow = f->extents.data_checksums;
+    if (f->fs->has_snapshots) {
+        uint32_t refs;
+        err = bfs_refcount_get_checked(&f->fs->refcount, blk, &refs);
+        if (err != BFS_OK) return err;
+        cow = cow || refs > 1;
     }
-
-    const uint8_t *data = file_stage_block(blk_buf, in, bs, blk_off, chunk,
-                                           new_mapping);
-    uint32_t crc = f->extents.data_checksums ? bfs_crc32(0, data, bs) : 0;
-    bool defer = blk_off + chunk < bs &&
-                 file_may_hold(f, disk_blk, new_mapping, cow_block);
-
-    if (new_mapping) {
-        err = file_store_block(f, disk_blk, data, defer, true);
-        if (err == BFS_OK)
-            err = bfs_extent_map_block(&f->extents, file_blk, disk_blk, crc);
-        if (err != BFS_OK)
-            return file_drop_new_block(f, disk_blk, err);
-        return BFS_OK;
+    if (file_may_hold(f, blk, false, cow)) {
+        bool held;
+        err = file_write_held(f, blk, false, in, blk_off, chunk, &held);
+        if (err == BFS_OK && held && blk_off + chunk == bs)
+            err = file_data_bio_write_back(f->fs->bio, blk);
+        if (err != BFS_OK || held) return err;
     }
-    if (cow_block) return file_replace_block(f, file_blk, data, crc, metadata);
-    return file_store_block(f, disk_blk, data, defer, false);
+    if (blk_off != 0 || chunk < bs) {
+        /* Verify retained data before calculating a replacement CRC. */
+        err = file_read_checked_block(f, file_blk, blk, f->fs->scratch);
+        if (err != BFS_OK) return err;
+    }
+    const uint8_t *data = file_stage_block(f->fs->scratch, in, bs, blk_off, chunk, false);
+    if (cow) {
+        uint32_t crc = f->extents.data_checksums ? bfs_crc32(0, data, bs) : 0;
+        return file_replace_block(f, file_blk, data, crc, metadata);
+    }
+    bool defer = blk_off + chunk < bs && file_may_hold(f, blk, false, false);
+    return file_store_block(f, blk, data, defer, false);
 }
 
 static int32_t file_write_with_metadata_unlocked(

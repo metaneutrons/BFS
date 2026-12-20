@@ -315,46 +315,9 @@ static bfs_err_t txn_seal_pools(bfs_fs_t *fs, bfs_data_run_undo_t *runs_undo,
     return err;
 }
 
-static bfs_err_t txn_commit_working(bfs_fs_t *fs)
+static bfs_err_t txn_reclaim_after_publication(bfs_fs_t *fs)
 {
-    bool sealed = false;
-    bfs_data_run_undo_t runs_undo;
-    bfs_err_t err = txn_seal_pools(fs, &runs_undo, &sealed);
-    if (err != BFS_OK) return err;
-    if (!sealed) {
-        err = bfs_freespace_return_reserve(&fs->freespace);
-        if (err != BFS_OK) {
-            bfs_freespace_restore_data_runs(&fs->freespace, &runs_undo);
-            return err;
-        }
-    }
-
-    /* Update superblock with current tree roots */
-    bfs_txn_set_dir_root(&fs->txn, fs->dir_tree.tree.root);
-    bfs_txn_set_free_root(&fs->txn, fs->freespace.tree.root);
-    bfs_txn_set_free_blocks(&fs->txn, fs->freespace.total_free);
-    bfs_txn_set_inode_root(&fs->txn, fs->inode_tree.root);
-    if (fs->has_snapshots)
-        fs->txn.sb_new.refcount_tree_root = bfs_be32(fs->refcount.tree.root);
-    fs->txn.sb_new.next_ino = bfs_be32(fs->next_ino);
-
-    err = bfs_txn_write_sb(&fs->txn);
-    if (err != BFS_OK) return err;
-    update_tree_txns(fs);
-
-    if (sealed) {
-        /* The replacement cannot be consumed before write_sb's successful
-         * sync. Only now are included retirements durably free. No callbacks
-         * or filesystem allocation occurred in the sealed interval. */
-        fs->pending_count = 0;
-        fs->freespace.allocation_frozen = false;
-#ifdef BFS_PERF_PROBE
-        bfs_perf_probe_counters.sealed_metadata_fences++;
-        bfs_perf_probe_counters.sealed_commits++;
-#endif
-        return BFS_OK;
-    }
-
+    bfs_err_t err;
     /* Process pending frees: Use a local buffer to avoid overwriting while processing */
     int sync_iterations = 0;
 #ifdef BFS_PERF_PROBE
@@ -403,6 +366,49 @@ static bfs_err_t txn_commit_working(bfs_fs_t *fs)
 
     /* The final superblock write already completed its device sync. */
     return BFS_OK;
+}
+
+static bfs_err_t txn_commit_working(bfs_fs_t *fs)
+{
+    bool sealed = false;
+    bfs_data_run_undo_t runs_undo;
+    bfs_err_t err = txn_seal_pools(fs, &runs_undo, &sealed);
+    if (err != BFS_OK) return err;
+    if (!sealed) {
+        err = bfs_freespace_return_reserve(&fs->freespace);
+        if (err != BFS_OK) {
+            bfs_freespace_restore_data_runs(&fs->freespace, &runs_undo);
+            return err;
+        }
+    }
+
+    /* Update superblock with current tree roots */
+    bfs_txn_set_dir_root(&fs->txn, fs->dir_tree.tree.root);
+    bfs_txn_set_free_root(&fs->txn, fs->freespace.tree.root);
+    bfs_txn_set_free_blocks(&fs->txn, fs->freespace.total_free);
+    bfs_txn_set_inode_root(&fs->txn, fs->inode_tree.root);
+    if (fs->has_snapshots)
+        fs->txn.sb_new.refcount_tree_root = bfs_be32(fs->refcount.tree.root);
+    fs->txn.sb_new.next_ino = bfs_be32(fs->next_ino);
+
+    err = bfs_txn_write_sb(&fs->txn);
+    if (err != BFS_OK) return err;
+    update_tree_txns(fs);
+
+    if (sealed) {
+        /* The replacement cannot be consumed before write_sb's successful
+         * sync. Only now are included retirements durably free. No callbacks
+         * or filesystem allocation occurred in the sealed interval. */
+        fs->pending_count = 0;
+        fs->freespace.allocation_frozen = false;
+#ifdef BFS_PERF_PROBE
+        bfs_perf_probe_counters.sealed_metadata_fences++;
+        bfs_perf_probe_counters.sealed_commits++;
+#endif
+        return BFS_OK;
+    }
+
+    return txn_reclaim_after_publication(fs);
 }
 
 bfs_err_t bfs_txn_commit(bfs_fs_t *fs)

@@ -793,161 +793,121 @@ static bfs_err_t alloc_data_at_goal_or_run(bfs_freespace_t *fs, bfs_blk_t goal,
     return alloc_data_at_goal(fs, goal, count);
 }
 
-static bfs_blk_t freespace_alloc_core(bfs_freespace_t *fs, uint32_t count,
-                                      bool data, bfs_blk_t goal)
+/* Reserve entries are individual blocks, never a contiguous extent. */
+static bfs_blk_t alloc_reserve_fallback(bfs_freespace_t *fs, uint32_t count)
 {
-    if (!fs || !fs->tree.bio || count == 0) return BFS_BLK_NULL;
-    fs->last_error = BFS_OK;
-    bfs_err_t owner_err = allocator_owner_error(fs);
-    if (owner_err != BFS_OK) {
-        fs->last_error = owner_err;
+    if (count != 1 || !fs->reserve_count) {
+        fs->last_error = BFS_ERR_NOSPC;
         return BFS_BLK_NULL;
     }
-    if (fs->reserve_count > BFS_ALLOC_RESERVE_SIZE) {
+    bfs_blk_t blk = fs->reserve[fs->reserve_count - 1];
+    if (blk == BFS_BLK_NULL || blk >= fs->tree.bio->block_count) {
         fs->last_error = BFS_ERR_CORRUPT;
         return BFS_BLK_NULL;
     }
-    uint32_t run_slot = BFS_DATA_RUN_SLOTS;
-    bool served = false;
-    bfs_err_t run_err = prepare_data_runs(fs, count, data ? goal : BFS_BLK_NULL,
-                                          &run_slot, &served);
-    if (run_err != BFS_OK) {
-        fs->last_error = run_err;
-        return BFS_BLK_NULL;
-    }
-    if (served) return goal;
-    bfs_blk_t saved_roving = fs->roving;
-    bfs_err_t refill_err = bfs_freespace_refill_reserve(fs);
-    fs->roving = saved_roving;
-    if (refill_err != BFS_OK) {
-        fs->last_error = refill_err;
-        return BFS_BLK_NULL;
-    }
-    uint64_t available = (uint64_t)fs->total_free + fs->reserve_count;
-    if (available < count) {
-        fs->last_error = BFS_ERR_NOSPC;
-        return BFS_BLK_NULL;
-    }
-    if (fs->total_free < count) {
-        if (count == 1 && fs->reserve_count > 0) {
-            bfs_blk_t blk = fs->reserve[fs->reserve_count - 1];
-            if (blk == BFS_BLK_NULL || blk >= fs->tree.bio->block_count) {
-                fs->last_error = BFS_ERR_CORRUPT;
-                return BFS_BLK_NULL;
-            }
-            fs->reserve_count--;
-            return blk;
-        }
-        fs->last_error = BFS_ERR_NOSPC;
-        return BFS_BLK_NULL;
-    }
+    fs->reserve_count--;
+    fs->last_error = BFS_OK;
+    return blk;
+}
 
-    fs->in_alloc = true;
-
+static bfs_err_t alloc_preferred(bfs_freespace_t *fs, uint32_t count, bool data,
+                                 bfs_blk_t goal, uint32_t run_slot, bfs_blk_t *result)
+{
+    if (!data && count != 1) return BFS_ERR_NOTFOUND;
+#ifdef BFS_PERF_PROBE
+    ULONG previous_phase = bfs_perf_probe_free_tree_phase_enter(
+        BFS_PERF_FREE_TREE_PHASE_ALLOCATION_BODY);
+#endif
+    bfs_err_t err;
     if (data) {
-#ifdef BFS_PERF_PROBE
-        ULONG previous_phase = bfs_perf_probe_free_tree_phase_enter(
-            BFS_PERF_FREE_TREE_PHASE_ALLOCATION_BODY);
-#endif
-        bfs_err_t goal_err = alloc_data_at_goal_or_run(fs, goal, count, run_slot);
-#ifdef BFS_PERF_PROBE
-        bfs_perf_probe_free_tree_phase_leave(previous_phase);
-#endif
-        if (goal_err == BFS_OK) {
-            fs->in_alloc = false;
-            fs->last_error = BFS_OK;
-            return goal;
-        }
-        if (goal_err != BFS_ERR_NOTFOUND) {
-            fs->in_alloc = false;
-            fs->last_error = goal_err;
-            return BFS_BLK_NULL;
-        }
-    } else if (count == 1) {
-        bfs_blk_t result = BFS_BLK_NULL;
+        err = alloc_data_at_goal_or_run(fs, goal, count, run_slot);
+        if (err == BFS_OK) *result = goal;
+    } else {
         uint32_t taken = 0;
-#ifdef BFS_PERF_PROBE
-        ULONG previous_phase = bfs_perf_probe_free_tree_phase_enter(
-            BFS_PERF_FREE_TREE_PHASE_ALLOCATION_BODY);
-#endif
-        bfs_err_t one_err = alloc_tail_from_highest(fs, 1, &result, &taken);
-#ifdef BFS_PERF_PROBE
-        bfs_perf_probe_free_tree_phase_leave(previous_phase);
-#endif
-        if (one_err == BFS_OK) {
-            fs->in_alloc = false;
-            fs->last_error = BFS_OK;
-            return result;
-        }
-        if (one_err != BFS_ERR_NOTFOUND) {
-            fs->last_error = one_err;
-            fs->in_alloc = false;
-            return BFS_BLK_NULL;
-        }
+        err = alloc_tail_from_highest(fs, 1, result, &taken);
     }
+#ifdef BFS_PERF_PROBE
+    bfs_perf_probe_free_tree_phase_leave(previous_phase);
+#endif
+    return err;
+}
 
-    /* First-fit scan starting from roving pointer */
+static bfs_err_t alloc_first_fit(bfs_freespace_t *fs, uint32_t count, bool data,
+                                 bfs_blk_t *result)
+{
     alloc_scan_ctx_t sc = {
         .need = count,
         .found_start = BFS_BLK_NULL,
-        .found_len = 0,
         .block_count = fs->tree.bio->block_count,
         .err = BFS_OK,
     };
-
     bfs_blk_t *roving = data ? &fs->data_roving : &fs->roving;
     uint32_t start_key = bfs_be32(*roving);
-    bfs_err_t scan_err = bfs_btree_scan(&fs->tree, &start_key, alloc_scan_cb, &sc);
-    if (scan_err != BFS_OK) {
-        fs->in_alloc = false;
-        fs->last_error = scan_err;
-        return BFS_BLK_NULL;
-    }
-    if (sc.err != BFS_OK) {
-        fs->in_alloc = false;
-        fs->last_error = sc.err;
-        return BFS_BLK_NULL;
-    }
+    bfs_err_t err = bfs_btree_scan(&fs->tree, &start_key, alloc_scan_cb, &sc);
+    if (err != BFS_OK) return err;
+    if (sc.err != BFS_OK) return sc.err;
 
     /* Wrap once, stopping at the first key already covered above. */
     if (sc.found_start == BFS_BLK_NULL && *roving > 0) {
         sc.stop_before = *roving;
-        scan_err = bfs_btree_scan(&fs->tree, NULL, alloc_scan_cb, &sc);
-        if (scan_err != BFS_OK) {
-            fs->in_alloc = false;
-            fs->last_error = scan_err;
-            return BFS_BLK_NULL;
-        }
-        if (sc.err != BFS_OK) {
-            fs->in_alloc = false;
-            fs->last_error = sc.err;
-            return BFS_BLK_NULL;
-        }
+        err = bfs_btree_scan(&fs->tree, NULL, alloc_scan_cb, &sc);
+        if (err != BFS_OK) return err;
+        if (sc.err != BFS_OK) return sc.err;
     }
-
     if (sc.found_start == BFS_BLK_NULL) {
-        if (count == 1 && fs->reserve_count > 0) {
-            bfs_blk_t result = fs->reserve[--fs->reserve_count];
-            fs->in_alloc = false;
-            return result;
-        }
-        fs->in_alloc = false;
-        fs->last_error = BFS_ERR_NOSPC;
-        return BFS_BLK_NULL;
+        *result = alloc_reserve_fallback(fs, count);
+        return fs->last_error;
     }
 
 #ifdef BFS_PERF_PROBE
     ULONG previous_phase = bfs_perf_probe_free_tree_phase_enter(
         BFS_PERF_FREE_TREE_PHASE_ALLOCATION_BODY);
 #endif
-    bfs_err_t err = take_free_range(fs, sc.found_start, sc.found_len,
-                                    sc.found_start, count, data, roving);
+    err = take_free_range(fs, sc.found_start, sc.found_len,
+                          sc.found_start, count, data, roving);
 #ifdef BFS_PERF_PROBE
     bfs_perf_probe_free_tree_phase_leave(previous_phase);
 #endif
+    if (err == BFS_OK) *result = sc.found_start;
+    return err;
+}
+
+static bfs_blk_t freespace_alloc_core(bfs_freespace_t *fs, uint32_t count,
+                                      bool data, bfs_blk_t goal)
+{
+    if (!fs || !fs->tree.bio || count == 0) return BFS_BLK_NULL;
+    fs->last_error = BFS_OK;
+    bfs_err_t err = allocator_owner_error(fs);
+    if (err == BFS_OK && fs->reserve_count > BFS_ALLOC_RESERVE_SIZE)
+        err = BFS_ERR_CORRUPT;
+    if (err != BFS_OK) {
+        fs->last_error = err;
+        return BFS_BLK_NULL;
+    }
+    uint32_t run_slot = BFS_DATA_RUN_SLOTS;
+    bool served = false;
+    err = prepare_data_runs(fs, count, data ? goal : BFS_BLK_NULL, &run_slot, &served);
+    if (err != BFS_OK) {
+        fs->last_error = err;
+        return BFS_BLK_NULL;
+    }
+    if (served) return goal;
+    bfs_blk_t saved_roving = fs->roving;
+    err = bfs_freespace_refill_reserve(fs);
+    fs->roving = saved_roving;
+    if (err != BFS_OK) {
+        fs->last_error = err;
+        return BFS_BLK_NULL;
+    }
+    if (fs->total_free < count) return alloc_reserve_fallback(fs, count);
+
+    bfs_blk_t result = BFS_BLK_NULL;
+    fs->in_alloc = true;
+    err = alloc_preferred(fs, count, data, goal, run_slot, &result);
+    if (err == BFS_ERR_NOTFOUND) err = alloc_first_fit(fs, count, data, &result);
     fs->in_alloc = false;
     fs->last_error = err;
-    return err == BFS_OK ? sc.found_start : BFS_BLK_NULL;
+    return err == BFS_OK ? result : BFS_BLK_NULL;
 }
 
 #ifdef BFS_PERF_PROBE
