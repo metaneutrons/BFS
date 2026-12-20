@@ -44,13 +44,15 @@ static BOOL check_reply_ownership(struct MsgPort *port)
     BOOL ok = GetMsg(reply) == &request.sp_Msg &&
               request.sp_Pkt.dp_Port == port && !request.sp_Pkt.dp_Res1 &&
               request.sp_Pkt.dp_Res2 == ERROR_BAD_NUMBER;
-    request.sp_Pkt.dp_Res1 = 123;
-    request.sp_Pkt.dp_Res2 = 456;
-    volatile LONG *res1 = &request.sp_Pkt.dp_Res1;
-    volatile LONG *res2 = &request.sp_Pkt.dp_Res2;
+    /* The handler runs in another task. Force the sentinel writes and
+     * reload both fields after the ordering packet has returned. */
+    volatile struct DosPacket *returned = &request.sp_Pkt;
+    returned->dp_Res1 = 123;
+    returned->dp_Res2 = 456;
     LONG minimum = DoPkt(port, BFS_ACTION_CHECK_MINIMUM, 0, 0, 0, 0, 0);
-    if (minimum <= 0 || GetMsg(reply) || *res1 != 123 || *res2 != 456) ok = FALSE;
-    volatile ULONG *reply_words = words;
+    if (GetMsg(reply) || minimum <= 0) ok = FALSE;
+    if (returned->dp_Res1 != 123 || returned->dp_Res2 != 456) ok = FALSE;
+    const volatile ULONG *reply_words = words;
     for (unsigned i = 0; i < BFS_CHECK_REPORT_WORDS; ++i)
         if (reply_words[i] != 0x55555555UL) ok = FALSE;
     DeleteMsgPort(reply);
