@@ -21,6 +21,8 @@ typedef struct {
      * a direct payload read identifies the data block. Zero means unknown. */
     // cppcheck-suppress unusedStructMember
     bfs_check_phase_t phase;
+    /* checking() records the tree root or block for report_check_incomplete(). */
+    // cppcheck-suppress unusedStructMember
     bfs_blk_t block;
     // cppcheck-suppress unusedStructMember
     uint32_t inode;
