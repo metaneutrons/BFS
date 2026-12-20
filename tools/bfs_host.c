@@ -2,6 +2,7 @@
 /* Canonical POSIX administration command for BFS images. */
 
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +31,7 @@ static void usage(void)
 
 static void report_open_error(const char *image, bfs_err_t error, const char *diagnostic)
 {
-    if (error == BFS_ERR_UNSUPPORTED && diagnostic[0])
+    if (diagnostic && diagnostic[0])
         fprintf(stderr, "%s\n", diagnostic);
     else
         bfs_host_report("Cannot open", image, error);
@@ -173,6 +174,8 @@ static int snapshot_command(int argc, char **argv)
     }
 
     error = run_snapshot_operation(&fs, operation, name);
+    if (error == BFS_OK && writable)
+        bfs_host_note_mutation_completed();
     if (error != BFS_OK) {
         bfs_fs_abandon(&fs);
         bfs_bio_close(bio);
@@ -234,15 +237,27 @@ static int mount_command(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
+    int result;
+    /* A closed pipe must reach the same flush/status path as a full disk.
+     * libfuse owns its own signal handling for the mount command. */
+    if (argc >= 2 && strcmp(argv[1], "mount") != 0)
+        signal(SIGPIPE, SIG_IGN);
     if (argc < 2) {
         usage();
-        return 2;
+        result = 2;
+    } else if (strcmp(argv[1], "format") == 0) {
+        result = format_command(argc, argv);
+    } else if (strcmp(argv[1], "check") == 0) {
+        result = check_command(argc, argv);
+    } else if (strcmp(argv[1], "snapshot") == 0) {
+        result = snapshot_command(argc, argv);
+    } else if (strcmp(argv[1], "info") == 0) {
+        result = info_command(argc, argv);
+    } else if (strcmp(argv[1], "mount") == 0) {
+        result = mount_command(argc, argv);
+    } else {
+        usage();
+        result = 2;
     }
-    if (strcmp(argv[1], "format") == 0) return format_command(argc, argv);
-    if (strcmp(argv[1], "check") == 0) return check_command(argc, argv);
-    if (strcmp(argv[1], "snapshot") == 0) return snapshot_command(argc, argv);
-    if (strcmp(argv[1], "info") == 0) return info_command(argc, argv);
-    if (strcmp(argv[1], "mount") == 0) return mount_command(argc, argv);
-    usage();
-    return 2;
+    return bfs_host_finish_command(result);
 }

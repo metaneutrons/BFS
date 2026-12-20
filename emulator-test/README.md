@@ -76,6 +76,14 @@ the window. The AROS configuration that `ci-test.sh` generates is byte-identical
 generated before the generator moved. The benchmark scripts (`bench-config.sh`, `run-bench.sh`)
 still write their own configurations for the PFS3 comparison, which this does not cover.
 
+For a release smoke test, set `BFS_GUEST_CLI` to the unpacked Amiga `bfs`
+alongside `BFS_HANDLER` and `BFS_TEST_BINARY`. Use a fresh volume named
+`BFSTest`. Before the test suite starts, the guest runs `bfs info DH1:` and
+`bfs check DH1:`. The runner checks the volume label and the `CLEAN` result.
+The run directory records SHA-256 digests of the guest binaries and ROM in
+`executed.sha256`. The release workflow also records the scope of each
+binary's test in `qualification.tsv`.
+
 ## Trace scenarios
 
 `make trace-scenarios` runs eight scripted listings in FS-UAE against the handler built with

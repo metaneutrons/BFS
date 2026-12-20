@@ -125,6 +125,25 @@ short-lived read-only mount over its cached block device, checks the committed
 filesystem state and drops that mount. It never repairs data and does not
 otherwise modify the handler's live mount. Packet
 handling is serial, so ordinary filesystem I/O waits until the scan completes.
+A failed mount, incomplete scan or failed teardown leaves all caller words
+untouched. A completed scan can return DOSTRUE with structural errors in
+word zero. Check the packet status before reading any words.
+
+Before requesting the scan, the CLI queries `BFS_ACTION_CHECK_MINIMUM`
+(3009, no arguments). Its positive primary result estimates the minimum
+additional heap in bytes for the second mount, both applicable maps and
+the optional data buffer. This query does no I/O and reserves no memory.
+Namespace and tree workspace varies with the volume contents. A zero result
+leaves the estimate unavailable, including with older handlers. The original
+four-word CHECK protocol is unchanged.
+
+The map budget defaults to 256 KiB combined. Define `BFS_CHECK_MAP_BYTES`
+at build time to tune it. One block requires one byte without snapshots or
+two bytes with snapshots. Large volumes repeat metadata walks per window.
+Namespace checks run once per tree and data CRCs once per covered block
+reference. The second mount, scratch space, namespace arrays and tree
+buffers are additional costs. For large volumes, use the offline host
+checker to avoid keeping the handler busy.
 `bfs check DRIVE:` is the matching AmigaDOS command. Older handlers return
 `ERROR_ACTION_NOT_KNOWN`.
 

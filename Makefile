@@ -319,6 +319,22 @@ $(BUILD_HOST)/bfs: tools/bfs_host.c tools/bfs_host_common.c tools/bfs_host_commo
 		tools/bfs_host.c tools/bfs_host_common.c $(BFS_FUSE_SRC) \
 		$(HOST_POSIX_OBJ) $(HOST_LIB) $(FUSE_LIBS)
 
+# Redirect allocations only in this test build, including the portable core.
+$(BUILD_HOST)/test_check_allocations: tests/test_check_allocations.c $(CORE_SRC) $(EMU_SRC) $(HOST_HEADERS)
+	@mkdir -p $(BUILD_HOST)
+	$(HOST_CC) $(HOST_CFLAGS) -include tests/allocation_faults.h -o $@ $< $(CORE_SRC) $(EMU_SRC)
+
+$(BUILD_HOST)/test_amiga_bio: tests/test_amiga_bio.c src/amiga/amiga_bio.c \
+		src/amiga/amiga_bio.h src/amiga/amiga_dma.h $(wildcard tests/amiga_bio_stubs/*/*.h) \
+		$(HOST_LIB) $(HOST_HEADERS)
+	@mkdir -p $(BUILD_HOST)
+	$(HOST_CC) $(HOST_CFLAGS) -Itests/amiga_bio_stubs -iquote src/amiga \
+		-o $@ $< src/amiga/amiga_bio.c $(HOST_LIB)
+
+$(BUILD_HOST)/test_amiga_dma: tests/test_amiga_dma.c src/amiga/amiga_dma.h tests/test_harness.h
+	@mkdir -p $(BUILD_HOST)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ $<
+
 $(BUILD_HOST)/test_%: tests/test_%.c $(CORE_SRC) $(EMU_SRC) $(HOST_HEADERS)
 	@mkdir -p $(BUILD_HOST)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ $< $(CORE_SRC) $(EMU_SRC)
@@ -572,8 +588,9 @@ amiga-test: amiga
 # The integration suite installs the same public administration command that
 # is shipped in release builds.  Keep a named target so CI, compatibility
 # tests, and local invocation cannot silently exercise different binaries.
-$(BUILD_AMIGA)/bfs: $(TOOL_SRCS_BFS) tools/bfs_command.h \
-		src/amiga/snapshot_protocol.h
+$(BUILD_AMIGA)/bfs: $(TOOL_SRCS_BFS) tools/bfs_command.h Makefile version.txt \
+		src/amiga/snapshot_protocol.h src/amiga/commit_protocol.h src/amiga/dos_string.h \
+		include/bfs_diagnostics.h include/bfs_dos_name.h include/bfs_types.h
 	@mkdir -p $(BUILD_AMIGA)
 	$(AMIGA_CC) $(AMIGA_TOOL_FLAGS) \
 		-o $@ $(TOOL_SRCS_BFS) $(AMIGA_TOOL_LDFLAGS)

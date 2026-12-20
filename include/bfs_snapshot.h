@@ -45,6 +45,11 @@ typedef bool (*bfs_snapshot_list_cb)(uint32_t id, const bfs_snapshot_record_t *r
 /* List all snapshots. */
 bfs_err_t bfs_snapshot_list(bfs_fs_t *fs, bfs_snapshot_list_cb cb, void *ctx);
 
+/* Copy the first visible record strictly after this ID (zero starts a
+ * listing). BFS_ERR_NOTFOUND means end. No callback or list allocation. */
+bfs_err_t bfs_snapshot_next(bfs_fs_t *fs, uint32_t after, uint32_t *id,
+                            bfs_snapshot_record_t *record);
+
 /* Find a snapshot by name. */
 bfs_err_t bfs_snapshot_find_by_name(bfs_fs_t *fs, const char *name,
                                       uint32_t *id_out,

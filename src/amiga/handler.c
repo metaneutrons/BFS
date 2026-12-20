@@ -175,6 +175,11 @@ struct bfs_handler {
     struct bfs_notify *notify_list;
     struct bfs_open_file *open_files;
     struct bfs_snapshot_pin *snapshot_pins;
+    /* A hint for the legacy ordinal SHOW cookie. A cache miss or a caller
+     * seeking backwards falls back to counting from the start. */
+    bfs_snapshot_record_t show_record;
+    bfs_dir_pos_t show_position;
+    uint32_t show_key;
     bfs_snapshot_startup_t *snapshot_startup;
     struct DosPacket *shutdown_packet;
     uint32_t next_snapshot_pin;
@@ -345,14 +350,21 @@ static struct DosPacket *GetPacket(struct MsgPort *port)
     return (struct DosPacket *)msg->mn_Node.ln_Name;
 }
 
-static void ReplyPacket(struct DosPacket *pkt, struct bfs_handler *h)
+/* PutMsg transfers ownership. Neither pkt nor dp_Link may be read again
+ * after this point, even when tracing or reporting startup failure. */
+static void ReplyPacketFrom(struct DosPacket *pkt, struct MsgPort *sender)
 {
     struct MsgPort *replyport = pkt->dp_Port;
     pkt->dp_Link->mn_Node.ln_Name = (char *)pkt;
     pkt->dp_Link->mn_Node.ln_Succ = NULL;
     pkt->dp_Link->mn_Node.ln_Pred = NULL;
-    pkt->dp_Port = h->msgport;
+    pkt->dp_Port = sender;
     PutMsg(replyport, pkt->dp_Link);
+}
+
+static void ReplyPacket(struct DosPacket *pkt, struct bfs_handler *h)
+{
+    ReplyPacketFrom(pkt, h->msgport);
 }
 
 static struct DosList *RegisterVolumeNode(struct bfs_handler *h,
@@ -2106,25 +2118,6 @@ static void CommitBeforeReset(struct bfs_handler *h)
 
 /* ── Packet dispatch ───────────────────────────────────────── */
 
-typedef struct {
-    uint32_t last_id;
-    uint32_t found_id;
-    bfs_snapshot_record_t rec;
-    bool found;
-} snap_next_ctx_t;
-
-static bool snap_next_cb(uint32_t id, const bfs_snapshot_record_t *rec, void *ctx)
-{
-    snap_next_ctx_t *sn = (snap_next_ctx_t *)ctx;
-    if (id > sn->last_id) {
-        sn->found_id = id;
-        sn->rec = *rec;
-        sn->found = true;
-        return false;
-    }
-    return true;
-}
-
 /* ── Directory scan context for EXAMINE_ALL ───────────────── */
 
 typedef struct {
@@ -2521,21 +2514,1333 @@ static LONG ComposeSoftLinkPath(struct bfs_handler *h, uint32_t ino,
     return (LONG)total;
 }
 
+typedef struct {
+    bfs_packet_word_t value;
+    bfs_packet_word_t secondary;
+} packet_result_t;
+
+/* Packet helpers borrow pkt, set the result and never reply. Only the
+ * dispatcher (or the final teardown of a pinned view) releases the packet. */
+static void PacketInfo(struct DosPacket *pkt, struct bfs_handler *h,
+                       packet_result_t *result)
+{
+    BPTR arg = (BPTR)(pkt->dp_Type == ACTION_DISK_INFO ? pkt->dp_Arg1 : pkt->dp_Arg2);
+    struct InfoData *id = (struct InfoData *)BADDR(arg);
+    if (!id) { result->secondary = ERROR_REQUIRED_ARG_MISSING; return; }
+    bfs_bio_t *bio = (bfs_bio_t *)(h + 1);
+    memset(id, 0, sizeof(*id));
+    id->id_DiskState = h->fs.mounted ?
+        (h->write_protected ? ID_WRITE_PROTECTED : ID_VALIDATED) : ID_VALIDATING;
+    id->id_NumBlocks = bio->block_count;
+    id->id_NumBlocksUsed = h->fs.mounted ?
+        (bio->block_count - bfs_freespace_free_blocks(&h->fs.freespace)) : 0;
+    id->id_BytesPerBlock = bio->block_size;
+    id->id_DiskType = h->fs.mounted ? BFS_SB_MAGIC : ID_UNREADABLE_DISK;
+    id->id_VolumeNode = MKBADDR(h->volnode);
+    id->id_InUse = DOSTRUE;
+    result->value = DOSTRUE;
+    result->secondary = 0;
+}
+
+/* Maximum combined ownership map storage, adjustable for smaller machines.
+ * Smaller windows trade additional metadata scans for memory. */
+#ifndef BFS_CHECK_MAP_BYTES
+#define BFS_CHECK_MAP_BYTES (256u * 1024u)
+#endif
+
+static void PacketCheck(struct DosPacket *pkt, struct bfs_handler *h,
+                        packet_result_t *result)
+{
+    ULONG *summary = (ULONG *)pkt->dp_Arg1;
+    bfs_fsck_report_t report;
+    bfs_err_t err;
+
+    if (!summary || pkt->dp_Arg2 <
+                    (LONG)(BFS_CHECK_REPORT_WORDS * sizeof(*summary))) {
+        result->secondary = ERROR_BAD_NUMBER;
+        return;
+    }
+
+    /* The handler processes packets serially. Scan a separate read-only
+     * mount so CHECK observes the last committed state without changing
+     * the live write transaction. Delayed changes are committed first so
+     * the check covers everything accepted so far. */
+    err = CommitDirty(h);
+    if (err != BFS_OK) {
+        result->secondary = Pfs4ToDosError(err);
+        return;
+    }
+    SendPendingNotifications(h);
+    /* Mount and I/O failures must never return report words. */
+    err = bfs_check_committed(&h->cache.bio, BFS_CHECK_MAP_BYTES, &report);
+    if (err != BFS_OK) {
+        result->secondary = Pfs4ToDosError(err);
+        return;
+    }
+    summary[0] = report.errors;
+    summary[1] = report.warnings;
+    summary[2] = report.leaked_blocks;
+    summary[3] = report.repaired_blocks;
+    result->value = DOSTRUE;
+    result->secondary = 0;
+}
+
+static void PacketLocateObject(struct DosPacket *pkt, struct bfs_handler *h,
+                               packet_result_t *result)
+{
+    char namebuf[BFS_NAME_MAX + 1];
+    uint8_t len;
+    uint32_t parent_ino;
+    bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg1,
+                                (BPTR)pkt->dp_Arg2, namebuf, &len,
+                                &parent_ino, h);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    uint32_t ino, type;
+
+    uint32_t lock_parent = parent_ino;
+    if (len == 0) {
+        /* Empty final component refers to the resolved directory, not
+         * necessarily the original lock (e.g. '/', '//' or ':'). */
+        bfs_lock_t *parent_lock = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
+        if (parent_lock && parent_lock->ino == parent_ino) {
+            ino = parent_lock->ino;
+            type = parent_lock->type;
+            lock_parent = parent_lock->parent_ino;
+        } else {
+            ino = parent_ino;
+            type = BFS_INODE_DIR;
+            lock_parent = BFS_ROOT_INO;
+            if (ino != BFS_ROOT_INO) {
+                err = bfs_dir_parent_get(&h->fs.dir_tree, ino,
+                                      &lock_parent);
+                if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+            }
+        }
+    } else {
+        err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
+                              &ino, &type);
+        if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+        /* A soft link is not locked itself; DOS follows it. */
+        if (type == BFS_INODE_SOFTLINK) { result->secondary = ERROR_IS_SOFT_LINK; return; }
+    }
+
+    bfs_lock_t *lk = MakeLock(h, ino, type, pkt->dp_Arg3, lock_parent);
+    if (!lk) { result->secondary = IoErr() ? IoErr() : ERROR_NO_FREE_STORE; return; }
+    result->value = BFS_PACKET_PTR(MKBADDR(lk));
+    result->secondary = 0;
+}
+
+static void PacketOpenFile(struct DosPacket *pkt, struct bfs_handler *h,
+                           packet_result_t *result)
+{
+    if (h->write_protected && pkt->dp_Type != ACTION_FINDINPUT) {
+        result->secondary = ERROR_DISK_WRITE_PROTECTED; return;
+    }
+    struct FileHandle *fh = (struct FileHandle *)BADDR(pkt->dp_Arg1);
+    if (!fh) { result->secondary = ERROR_REQUIRED_ARG_MISSING; return; }
+    char namebuf[BFS_NAME_MAX + 1];
+    uint8_t len;
+    uint32_t parent_ino;
+    uint32_t ino, type;
+    bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg2,
+                                (BPTR)pkt->dp_Arg3, namebuf, &len,
+                                &parent_ino, h);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    bfs_open_file_t *open_file = AllocateOpenFile();
+    if (!open_file) { result->secondary = ERROR_NO_FREE_STORE; return; }
+
+    err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
+                          &ino, &type);
+    BOOL existed = (err == BFS_OK);
+
+    if (err == BFS_ERR_NOTFOUND) {
+        if (pkt->dp_Type == ACTION_FINDOUTPUT ||
+            pkt->dp_Type == ACTION_FINDUPDATE) {
+            /* Create the file */
+            err = bfs_fs_reserve(&h->fs, 5);
+            if (err != BFS_OK) {
+                FreeVec(open_file); result->secondary = Pfs4ToDosError(err); return;
+            }
+            err = bfs_fs_create_file_with_stamp(&h->fs, parent_ino, namebuf,
+                                                len, SampleInodeStamp,
+                                                NULL, &ino);
+            if (err != BFS_OK) {
+                FreeVec(open_file); result->secondary = Pfs4ToDosError(err); return;
+            }
+            type = BFS_INODE_FILE;
+            h->dirty = true;
+            h->notify_pending = true;
+        } else {
+            FreeVec(open_file);
+            result->secondary = ERROR_OBJECT_NOT_FOUND;
+            return;
+        }
+    } else if (err != BFS_OK) {
+        FreeVec(open_file);
+        result->secondary = Pfs4ToDosError(err);
+        return;
+    }
+
+    /* A soft link is not opened itself; DOS follows it, also to create
+     * or truncate its target. */
+    if (type == BFS_INODE_SOFTLINK) {
+        FreeVec(open_file);
+        result->secondary = ERROR_IS_SOFT_LINK;
+        return;
+    }
+
+    if (type != BFS_INODE_FILE && type != BFS_INODE_HARDLINK) {
+        FreeVec(open_file);
+        result->secondary = ERROR_OBJECT_WRONG_TYPE;
+        return;
+    }
+
+    LONG access = pkt->dp_Type == ACTION_FINDOUTPUT ? EXCLUSIVE_LOCK : SHARED_LOCK;
+    if (InodeAccessConflicts(h, ino, access)) {
+        FreeVec(open_file);
+        result->secondary = ERROR_OBJECT_IN_USE;
+        return;
+    }
+
+    err = bfs_file_open(&open_file->file, &h->fs, ino);
+    if (err != BFS_OK) {
+        if (!existed) {
+            bfs_err_t cleanup_err = bfs_fs_delete_file(&h->fs, parent_ino, namebuf, len);
+            if (cleanup_err != BFS_OK) err = cleanup_err;
+        }
+        FreeVec(open_file);
+        result->secondary = Pfs4ToDosError(err);
+        return;
+    }
+    /* The check uses the inode the open just read, so the two agree and
+     * the packet reads the inode once. */
+    uint32_t mask = pkt->dp_Type == ACTION_FINDOUTPUT ?
+                    FIBF_DELETE | FIBF_WRITE : FIBF_READ;
+    result->secondary = ProtectionError(bfs_file_protection(&open_file->file), mask);
+    if (result->secondary) { FreeVec(open_file); return; }
+    if (pkt->dp_Type == ACTION_FINDOUTPUT && existed) {
+        /* Existing file opened for output — truncate to 0 */
+        err = bfs_file_truncate(&open_file->file, 0);
+        if (err != BFS_OK) {
+            FreeVec(open_file);
+            result->secondary = Pfs4ToDosError(err);
+            return;
+        }
+        result->secondary = MarkFileChanged(h, ino);
+        if (result->secondary) { FreeVec(open_file); return; }
+    }
+
+    TrackOpenFile(h, open_file, access, parent_ino, type);
+    fh->fh_Arg1 = BFS_PACKET_PTR(&open_file->file);
+    result->value = DOSTRUE;
+    result->secondary = 0;
+}
+
+static void PacketRead(struct DosPacket *pkt, struct bfs_handler *h,
+                       packet_result_t *result)
+{
+    result->value = -1;
+    bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
+    void *buf = (void *)pkt->dp_Arg2;
+    LONG len = pkt->dp_Arg3;
+    if (!FindOpenFile(h, f) || len < 0 || (!buf && len != 0)) {
+        result->value = -1;
+        result->secondary = ERROR_BAD_NUMBER;
+        return;
+    }
+
+    /* The core checks FIBF_READ on the inode it refreshes for the read. */
+    int32_t n = bfs_file_read_checked(f, buf, (uint32_t)len, FIBF_READ);
+    if (n < 0) {
+        result->value = -1;
+        result->secondary = n == BFS_ERR_PROTECTED ? ERROR_READ_PROTECTED
+                                      : Pfs4ToDosError((bfs_err_t)n);
+    } else {
+        result->value = n;
+        result->secondary = 0;
+    }
+}
+
+static void PacketWrite(struct DosPacket *pkt, struct bfs_handler *h,
+                        packet_result_t *result)
+{
+    result->value = -1;
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
+    void *buf = (void *)pkt->dp_Arg2;
+    LONG len = pkt->dp_Arg3;
+    bfs_open_file_t *open_file = FindOpenFile(h, f);
+    if (!open_file || len < 0 ||
+        (!buf && len != 0)) {
+        result->value = -1;
+        result->secondary = open_file ? ERROR_BAD_NUMBER : ERROR_INVALID_LOCK;
+        return;
+    }
+
+    /* The core checks FIBF_WRITE on the inode it refreshes for the write,
+     * so the packet needs no separate inode read. */
+    int32_t n = bfs_file_write_checked(f, buf, (uint32_t)len,
+                                      SampleInodeStamp, NULL, FIBF_ARCHIVE,
+                                      FIBF_WRITE);
+    if (n < 0) {
+        result->value = -1;
+        result->secondary = Pfs4ToDosError((bfs_err_t)n);
+    } else {
+        if (n > 0) {
+            h->dirty = true;
+            h->notify_pending = true;
+        }
+        result->secondary = 0;
+        result->value = n;
+    }
+}
+
+static void PacketSeek(struct DosPacket *pkt, struct bfs_handler *h,
+                       packet_result_t *result)
+{
+    result->value = -1;
+    bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
+    LONG offset = pkt->dp_Arg2;
+    LONG mode = pkt->dp_Arg3;
+    if (!FindOpenFile(h, f)) { result->secondary = ERROR_INVALID_LOCK; return; }
+
+    /* Return old position */
+    LONG old_pos = (LONG)f->offset;
+
+    int bfs_mode = FileSeekMode(mode);
+    if (bfs_mode < 0) { result->secondary = ERROR_BAD_NUMBER; return; }
+
+    int64_t new_pos = bfs_file_seek(f, (int64_t)offset, bfs_mode);
+    if (new_pos < 0) {
+        result->value = -1;
+        result->secondary = ERROR_SEEK_ERROR;
+    } else {
+        result->value = old_pos;
+        result->secondary = 0;
+    }
+}
+
+static void PacketCreateDir(struct DosPacket *pkt, struct bfs_handler *h,
+                            packet_result_t *result)
+{
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    char namebuf[BFS_NAME_MAX + 1];
+    uint8_t len;
+    uint32_t parent_ino;
+    bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg1,
+                                (BPTR)pkt->dp_Arg2, namebuf, &len,
+                                &parent_ino, h);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    bfs_lock_t *lk = (bfs_lock_t *)AllocVec(sizeof(bfs_lock_t), MEMF_CLEAR);
+    if (!lk) { result->secondary = ERROR_NO_FREE_STORE; return; }
+    err = bfs_fs_reserve(&h->fs, 5);
+    if (err != BFS_OK) {
+        FreeVec(lk); result->secondary = Pfs4ToDosError(err); return;
+    }
+    uint32_t ino;
+    err = bfs_fs_mkdir(&h->fs, parent_ino, namebuf, len, &ino);
+    if (err != BFS_OK) {
+        FreeVec(lk); result->secondary = Pfs4ToDosError(err); return;
+    }
+
+    AttachLock(h, lk, ino, BFS_INODE_DIR, SHARED_LOCK, parent_ino);
+    result->value = BFS_PACKET_PTR(MKBADDR(lk));
+    result->secondary = 0;
+    h->dirty = true;
+    h->notify_pending = true;
+}
+
+static void PacketDeleteObject(struct DosPacket *pkt, struct bfs_handler *h,
+                               packet_result_t *result)
+{
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    result->secondary = Pfs4ToDosError(bfs_fs_reserve(&h->fs, 10));
+    if (result->secondary) return;
+    char namebuf[BFS_NAME_MAX + 1];
+    uint8_t len;
+    uint32_t parent_ino;
+    bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg1,
+                                (BPTR)pkt->dp_Arg2, namebuf, &len,
+                                &parent_ino, h);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    /* One lookup in the core; the guard refuses an object in use, and the
+     * core checks FIBF_DELETE on the inode it reads anyway. */
+    delete_guard_t guard = { h, false };
+    err = bfs_fs_delete_object_checked(&h->fs, parent_ino, namebuf, len,
+                                       FIBF_DELETE, DeleteGuard, &guard);
+    if (guard.in_use) { result->secondary = ERROR_OBJECT_IN_USE; return; }
+    if (err == BFS_ERR_PROTECTED) { result->secondary = ERROR_DELETE_PROTECTED; return; }
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    result->value = DOSTRUE;
+    result->secondary = 0;
+    h->dirty = true;
+    h->notify_pending = true;
+}
+
+static void PacketRenameObject(struct DosPacket *pkt, struct bfs_handler *h,
+                               packet_result_t *result)
+{
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    result->secondary = Pfs4ToDosError(bfs_fs_reserve(&h->fs, 8));
+    if (result->secondary) return;
+    char old_name[BFS_NAME_MAX + 1], new_name[BFS_NAME_MAX + 1];
+    uint8_t old_len, new_len;
+    uint32_t old_parent, new_parent;
+    bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg1,
+                                (BPTR)pkt->dp_Arg2, old_name, &old_len,
+                                &old_parent, h);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    err = ResolvePath((BPTR)pkt->dp_Arg3, (BPTR)pkt->dp_Arg4,
+                      new_name, &new_len, &new_parent, h);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    uint32_t ino;
+    err = bfs_dir_lookup(&h->fs.dir_tree, old_parent, old_name,
+                         old_len, &ino, NULL);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    if (InodeIsInUse(h, ino)) { result->secondary = ERROR_OBJECT_IN_USE; return; }
+
+    err = bfs_fs_rename(&h->fs, old_parent, old_name, old_len,
+                        new_parent, new_name, new_len);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    result->value = DOSTRUE;
+    result->secondary = 0;
+    h->dirty = true;
+    h->notify_pending = true;
+}
+
+static void PacketExamineObject(struct DosPacket *pkt, struct bfs_handler *h,
+                                packet_result_t *result)
+{
+    bfs_lock_t *lk = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
+    struct FileInfoBlock *fib = (struct FileInfoBlock *)BADDR(pkt->dp_Arg2);
+    if (!lk || !pkt->dp_Arg2) { result->secondary = ERROR_REQUIRED_ARG_MISSING; return; }
+    if (!LockIsOwned(h, lk)) { result->secondary = ERROR_INVALID_LOCK; return; }
+
+    uint64_t size = 0;
+    uint32_t prot = 0;
+    bfs_inode_t inode;
+    bfs_err_t err = bfs_inode_read(&h->fs.inode_tree, lk->ino, &inode);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    size = ((uint64_t)bfs_be32(inode.size_hi) << 32) | bfs_be32(inode.size_lo);
+    prot = bfs_be32(inode.protection);
+
+    char name[BFS_NAME_MAX + 1];
+    uint8_t name_len;
+    err = NameForLock(h, lk, name, &name_len);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    FillFib(fib, name, name_len, lk->ino, lk->type, size, prot,
+            &inode);
+    if (pkt->dp_Type == BFS_ACTION_EXAMINE_OBJECT64) FillFib64(fib, size);
+    err = FillFibComment(h, fib, lk->ino, &inode);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    /* Store scan index 0 in fib_DiskKey for EXAMINE_NEXT */
+    fib->fib_DiskKey = 0;
+    result->value = DOSTRUE;
+    result->secondary = 0;
+}
+
+static void PacketExamineNext(struct DosPacket *pkt, struct bfs_handler *h,
+                              packet_result_t *result)
+{
+    bfs_lock_t *lk = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
+    struct FileInfoBlock *fib = (struct FileInfoBlock *)BADDR(pkt->dp_Arg2);
+    if (!lk || !pkt->dp_Arg2) { result->secondary = ERROR_REQUIRED_ARG_MISSING; return; }
+    if (!LockIsOwned(h, lk)) { result->secondary = ERROR_INVALID_LOCK; return; }
+
+    char namebuf[BFS_NAME_MAX + 1];
+    uint32_t position = (uint32_t)fib->fib_DiskKey;
+    #ifdef BFS_TRACE
+    TraceCallBegin(h, lk, BFS_TRACE_EV_EXNEXT, position == 0, false, NULL);
+    #endif
+    exam_next_ctx_t ctx;
+    ctx.seen = 0;
+    ctx.name_out = namebuf;
+    ctx.got_entry = false;
+
+    bool fallback;
+    bool consumed_stop = true;
+    bfs_err_t err;
+    const exnext_entry_t *entry = ExNextEntry(h, lk, position, &err, &fallback);
+    if (fallback) {
+        err = ScanDirectoryFrom(h, lk, position, exam_next_pos_cb, &ctx,
+                                &ctx.skip_count, true);
+        CursorClearConsumedStop(lk);
+    } else if (entry) {
+        const exnext_batch_t *b = lk->cursor->batch;
+        ctx.got_entry = true;
+        ctx.name_len = entry->name_len;
+        ctx.ino_out = entry->ino;
+        ctx.type_out = entry->type;
+        ctx.pos_out = entry->pos;
+        consumed_stop = b->next == b->count && b->stopped_at_last;
+    }
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    if (!ctx.got_entry) {
+        result->secondary = ERROR_NO_MORE_ENTRIES;
+        return;
+    }
+
+    /* Read inode for size, protection, dates */
+    /* A batch entry serves its name and inode copy in place. */
+    bfs_inode_t en_inode;
+    const bfs_inode_t *inode = &en_inode;
+    const char *en_name = entry ? entry->name : namebuf;
+    uint64_t en_size = 0; uint32_t en_prot = 0;
+    err = entry ? ExNextInode(h, lk->cursor->batch, entry, &en_inode, &inode)
+                : bfs_inode_read(&h->fs.inode_tree, ctx.ino_out, &en_inode);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    en_size = ((uint64_t)bfs_be32(inode->size_hi) << 32) | bfs_be32(inode->size_lo);
+    en_prot = bfs_be32(inode->protection);
+    FillFib(fib, en_name, ctx.name_len, ctx.ino_out, ctx.type_out, en_size, en_prot, inode);
+    if (pkt->dp_Type == BFS_ACTION_EXAMINE_NEXT64) FillFib64(fib, en_size);
+    err = FillFibComment(h, fib, ctx.ino_out, inode);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    CursorRemember(lk, position + 1, &ctx.pos_out, consumed_stop);
+    fib->fib_DiskKey = (LONG)(position + 1);
+    result->value = DOSTRUE;
+    result->secondary = 0;
+}
+
+static void PacketSetProtect(struct DosPacket *pkt, struct bfs_handler *h,
+                             packet_result_t *result)
+{
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    /* dp_Arg1=unused, dp_Arg2=lock, dp_Arg3=name(BSTR), dp_Arg4=mask */
+    char namebuf[BFS_NAME_MAX + 1];
+    uint8_t len;
+    uint32_t parent_ino;
+    bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg2,
+                                (BPTR)pkt->dp_Arg3, namebuf, &len,
+                                &parent_ino, h);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    uint32_t ino, type;
+    err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
+                         &ino, &type);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    bfs_inode_t inode;
+    err = bfs_inode_read(&h->fs.inode_tree, ino, &inode);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    inode.protection = bfs_be32((uint32_t)pkt->dp_Arg4);
+    err = bfs_inode_write(&h->fs.inode_tree, ino, &inode);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    result->value = DOSTRUE;
+    result->secondary = 0;
+    h->dirty = true;
+    h->notify_pending = true;
+}
+
+static void PacketMakeLink(struct DosPacket *pkt, struct bfs_handler *h,
+                           packet_result_t *result)
+{
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    char namebuf[BFS_NAME_MAX + 1];
+    uint8_t len;
+    uint32_t parent_ino;
+    bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg1,
+                                (BPTR)pkt->dp_Arg2, namebuf, &len,
+                                &parent_ino, h);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    LONG soft_flag = pkt->dp_Arg4;
+
+    if (soft_flag == 0) {
+        if (!pkt->dp_Arg3) { result->secondary = ERROR_REQUIRED_ARG_MISSING; return; }
+        bfs_lock_t *target = (bfs_lock_t *)BADDR(pkt->dp_Arg3);
+        if (!LockIsOwned(h, target)) { result->secondary = ERROR_INVALID_LOCK; return; }
+        uint32_t target_ino = LockIno((BPTR)pkt->dp_Arg3);
+        err = bfs_fs_make_hardlink(&h->fs, parent_ino, namebuf, len,
+                                   target_ino);
+        if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    } else {
+        /* A soft link's target is a C string, not a BSTR (MakeLink
+         * passes "a pointer to a null-terminated path string"). The
+         * format stores at most UINT16_MAX bytes. */
+        const char *target = (const char *)pkt->dp_Arg3;
+        uint32_t target_len = target ? BoundedStringLength(target, UINT16_MAX + 1u) : 0;
+        if (target_len == 0) { result->secondary = ERROR_REQUIRED_ARG_MISSING; return; }
+        if (target_len > UINT16_MAX) { result->secondary = ERROR_LINE_TOO_LONG; return; }
+        err = bfs_fs_make_softlink(&h->fs, parent_ino, namebuf, len,
+                                   target, (uint16_t)target_len);
+        if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    }
+    result->value = DOSTRUE;
+    result->secondary = 0;
+    h->dirty = true;
+    h->notify_pending = true;
+}
+
+static void PacketReadLink(struct DosPacket *pkt, struct bfs_handler *h,
+                           packet_result_t *result)
+{
+    /* dp_Arg1=lock, dp_Arg2=path (C string), dp_Arg3=buffer, dp_Arg4=size.
+     * The soft link is the last component of path, or the directory
+     * component at which another packet reported ERROR_IS_SOFT_LINK.
+     * Res1 is the length of the path that replaces it, -1 on error, or
+     * -2 if the buffer is too small; dos.library then retries with a
+     * larger buffer. */
+    const char *path = (const char *)pkt->dp_Arg2;
+    if (!path) { result->secondary = ERROR_REQUIRED_ARG_MISSING; return; }
+    uint32_t path_len = BoundedStringLength(path, BFS_NAME_MAX + 1);
+    if (path_len > BFS_NAME_MAX) { result->secondary = ERROR_LINE_TOO_LONG; return; }
+    char *buf = (char *)pkt->dp_Arg3;
+    LONG bufsize = pkt->dp_Arg4;
+    if (!buf || bufsize <= 0) { result->secondary = ERROR_BAD_NUMBER; return; }
+
+    uint32_t parent_ino;
+    const char *link;
+    uint8_t remaining;
+    bfs_err_t err = WalkPath((BPTR)pkt->dp_Arg1, path, (uint8_t)path_len,
+                             &parent_ino, &link, &remaining, h);
+    uint8_t link_len = remaining;
+    if (err == HANDLER_ERR_IS_SOFT_LINK) {
+        link_len = 0;
+        while (link_len < remaining && link[link_len] != '/') link_len++;
+    } else if (err != BFS_OK) {
+        result->secondary = Pfs4ToDosError(err);
+        return;
+    } else if (link_len && link[link_len - 1] == '/') {
+        link_len--;
+    }
+    if (link_len == 0) { result->secondary = ERROR_OBJECT_WRONG_TYPE; return; }
+    uint32_t ino, type;
+    err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, link, link_len,
+                         &ino, &type);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    if (type != BFS_INODE_SOFTLINK) { result->secondary = ERROR_OBJECT_WRONG_TYPE; return; }
+
+    const char *rest = link + link_len;
+    soft_link_request_t request = {
+        path, (uint32_t)(link - path), rest, (uint32_t)(path + path_len - rest)
+    };
+    LONG error = 0;
+    LONG n = ComposeSoftLinkPath(h, ino, &request, buf, bufsize, &error);
+    result->value = n;
+    result->secondary = n == -2 ? ERROR_LINE_TOO_LONG : error;
+}
+
+static void PacketSetComment(struct DosPacket *pkt, struct bfs_handler *h,
+                             packet_result_t *result)
+{
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    char namebuf[BFS_NAME_MAX + 1];
+    uint8_t len;
+    uint32_t parent_ino;
+    bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg2,
+                                (BPTR)pkt->dp_Arg3, namebuf, &len,
+                                &parent_ino, h);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    uint32_t ino, type;
+    err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
+                         &ino, &type);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    UBYTE *bcomment = (UBYTE *)BADDR(pkt->dp_Arg4);
+    if (!bcomment) { result->secondary = ERROR_REQUIRED_ARG_MISSING; return; }
+    uint32_t clen = BstrLength(bcomment, 80);
+    if (clen > 79) { result->secondary = ERROR_COMMENT_TOO_BIG; return; }
+    err = bfs_fs_set_comment(&h->fs, ino, (const char *)BstrText(bcomment), clen);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    result->value = DOSTRUE;
+    result->secondary = 0;
+    h->dirty = true;
+    h->notify_pending = true;
+}
+
+static void PacketExamineAll(struct DosPacket *pkt, struct bfs_handler *h,
+                             packet_result_t *result)
+{
+    bfs_lock_t *lk = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
+    UBYTE *buffer = (UBYTE *)pkt->dp_Arg2;
+    LONG bufsize = pkt->dp_Arg3;
+    LONG type = pkt->dp_Arg4;
+    struct ExAllControl *eac = (struct ExAllControl *)pkt->dp_Arg5;
+    if (!lk || !buffer || !eac) { result->secondary = ERROR_REQUIRED_ARG_MISSING; return; }
+    if (!LockIsOwned(h, lk)) { result->secondary = ERROR_INVALID_LOCK; return; }
+    if (lk->type != BFS_INODE_DIR) { result->secondary = ERROR_OBJECT_WRONG_TYPE; return; }
+    /* Let dos.library's ExNext fallback invoke optional caller hooks. */
+    if (eac->eac_MatchFunc) { result->secondary = ERROR_ACTION_NOT_KNOWN; return; }
+    if (bufsize < (LONG)sizeof(struct ExAllData) ||
+        type < ED_NAME || type > ED_COMMENT) {
+        result->secondary = ERROR_BAD_NUMBER; return;
+    }
+
+    #ifdef BFS_TRACE
+    TraceCallBegin(h, lk, BFS_TRACE_EV_EXALL, (uint32_t)eac->eac_LastKey == 0,
+                   eac->eac_MatchString != NULL, eac);
+    #endif
+    eac->eac_Entries = 0;
+    exall_optimized_ctx_t ectx = {
+        .h = h, .eac = eac, .buffer = buffer, .pos = buffer,
+        .end = buffer + bufsize, .type = type, .lock = lk,
+        .seen = 0, .position = (uint32_t)eac->eac_LastKey,
+        .last_ead = NULL, .overflow = false, .err = BFS_OK,
+        .have_last = false
+    };
+
+    CursorClearConsumedStop(lk);
+    ExNextBatchDrop(lk);
+    bfs_err_t err;
+    exall_batch_t *batch = (exall_batch_t *)AllocVec(sizeof(*batch), MEMF_ANY);
+    if (batch) {
+        err = ExAllBatched(h, lk, &ectx, batch);
+        FreeVec(batch);
+    } else {
+        /* Without the batch memory, entry by entry as before. */
+        err = ScanDirectoryFrom(h, lk, ectx.position, exall_optimized_cb,
+                                &ectx, &ectx.skip_count, false);
+    }
+    if (ectx.have_last)
+        CursorRemember(lk, ectx.position, &ectx.last, false);
+    if (err == BFS_OK) err = ectx.err;
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    if (eac->eac_Entries > 0) {
+        /* Return DOSTRUE if we found any entries; ectx.overflow signals if more remain */
+        result->value = ectx.overflow ? DOSTRUE : DOSFALSE;
+        result->secondary = ectx.overflow ? 0 : ERROR_NO_MORE_ENTRIES;
+    } else {
+        result->secondary = ectx.overflow ? ERROR_BUFFER_OVERFLOW : ERROR_NO_MORE_ENTRIES;
+    }
+}
+
+static void PacketSnapshotCreate(struct DosPacket *pkt, struct bfs_handler *h,
+                                 packet_result_t *result)
+{
+    h->show_key = 0;
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    UBYTE *bname = (UBYTE *)BADDR(pkt->dp_Arg1);
+    uint32_t nlen = BstrLength(bname, BFS_SNAPSHOT_NAME_MAX);
+    if (nlen == 0 || nlen >= BFS_SNAPSHOT_NAME_MAX) {
+        result->secondary = ERROR_INVALID_COMPONENT_NAME; return;
+    }
+    char name[BFS_NAME_BSTR_MAX];
+    memcpy(name, BstrText(bname), nlen);
+    name[nlen] = 0;
+    bfs_err_t err = bfs_snapshot_create(&h->fs, name);
+    if (err == BFS_OK) {
+        result->value = DOSTRUE;
+        result->secondary = 0;
+        SendNotifications(h);
+    } else {
+        result->secondary = Pfs4ToDosError(err);
+    }
+}
+
+static void PacketSnapshotDelete(struct DosPacket *pkt, struct bfs_handler *h,
+                                 packet_result_t *result)
+{
+    h->show_key = 0;
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    UBYTE *bname = (UBYTE *)BADDR(pkt->dp_Arg1);
+    uint32_t nlen = BstrLength(bname, BFS_SNAPSHOT_NAME_MAX);
+    if (nlen == 0 || nlen >= BFS_SNAPSHOT_NAME_MAX) {
+        result->secondary = ERROR_INVALID_COMPONENT_NAME; return;
+    }
+    char name[BFS_NAME_BSTR_MAX];
+    memcpy(name, BstrText(bname), nlen);
+    name[nlen] = 0;
+    uint32_t id = 0;
+    bfs_err_t err = bfs_snapshot_find_by_name(&h->fs, name, &id, NULL);
+    if (err == BFS_OK && SnapshotPinExists(h, id)) {
+        result->secondary = ERROR_OBJECT_IN_USE;
+        return;
+    }
+    if (err == BFS_OK)
+        err = bfs_snapshot_delete(&h->fs, id);
+    if (err == BFS_OK) {
+        result->value = DOSTRUE;
+        result->secondary = 0;
+        SendNotifications(h);
+    } else {
+        result->secondary = Pfs4ToDosError(err);
+    }
+}
+
+static void PacketSnapshotList(struct DosPacket *pkt, struct bfs_handler *h,
+                               packet_result_t *result)
+{
+    /* dp_Arg1 = buffer (APTR), dp_Arg2 = bufsize, dp_Arg3 = last_id (0=start)
+     * Returns: DOSTRUE + name\0 + big-endian id + reserved zero word
+     *          DOSFALSE when no more entries
+     *          dp_Res2 = next last_id */
+    char *outbuf = (char *)pkt->dp_Arg1;
+    LONG bufsize = pkt->dp_Arg2;
+    uint32_t last_id = (uint32_t)pkt->dp_Arg3;
+
+    if (!outbuf || bufsize < 64) {
+        result->secondary = ERROR_BAD_NUMBER;
+        return;
+    }
+    if (!h->fs.has_snapshots) {
+        result->secondary = 0;
+        return;
+    }
+
+    uint32_t id;
+    bfs_snapshot_record_t rec;
+    bfs_err_t err = bfs_snapshot_next(&h->fs, last_id, &id, &rec);
+    if (err != BFS_OK) {
+        result->secondary = err == BFS_ERR_NOTFOUND ? 0 : Pfs4ToDosError(err);
+        return;
+    }
+    char *p = outbuf;
+    int nlen = 0; while (nlen < 32 && rec.name[nlen]) nlen++;
+    memcpy(p, rec.name, nlen); p += nlen;
+    *p++ = 0; /* null-terminate name */
+    /* Keep the trailing word for existing packet consumers. Snapshot
+     * records do not contain a creation date. */
+    bfs_store_be32(p, id); p += 4;
+    bfs_store_be32(p, 0); p += 4;
+
+    result->value = DOSTRUE;
+    result->secondary = (LONG)id; /* next last_id */
+}
+
+static void PacketSnapshotShow(struct DosPacket *pkt, struct bfs_handler *h,
+                               packet_result_t *result)
+{
+    /* dp_Arg1 = BSTR snapshot name
+     * dp_Arg2 = output buffer (APTR)
+     * dp_Arg3 = buffer size
+     * dp_Arg4 = last_key (0 = start from beginning)
+     * Returns: dp_Res1 = DOSTRUE if entry returned, DOSFALSE if done
+     *          dp_Res2 = next last_key (for continuation)
+     *          Buffer contains type, name, size, protection and date. */
+    if (!h->fs.has_snapshots) { result->secondary = ERROR_OBJECT_NOT_FOUND; return; }
+    UBYTE *bname = (UBYTE *)BADDR(pkt->dp_Arg1);
+    char *outbuf = (char *)pkt->dp_Arg2;
+    LONG bufsize = pkt->dp_Arg3;
+    uint32_t last_key = (uint32_t)pkt->dp_Arg4;
+    uint32_t nlen = BstrLength(bname, BFS_SNAPSHOT_NAME_MAX);
+    if (nlen == 0 || nlen >= BFS_SNAPSHOT_NAME_MAX || !outbuf ||
+        bufsize < BFS_SNAPSHOT_ENTRY_SIZE) {
+        result->secondary = ERROR_BAD_NUMBER; return;
+    }
+
+    /* Find snapshot by name */
+    char sname[BFS_NAME_BSTR_MAX]; memcpy(sname, BstrText(bname), nlen); sname[nlen] = 0;
+
+    bool resume = last_key && h->show_key == last_key &&
+                  memcmp(h->show_record.name, sname, nlen + 1) == 0;
+    bfs_err_t err;
+    if (!resume) {
+        h->show_key = 0;
+        err = bfs_snapshot_find_by_name(&h->fs, sname, NULL, &h->show_record);
+        if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    }
+
+    bfs_dir_tree_t snap_dir;
+    bfs_btree_t snap_inodes;
+    err = bfs_snapshot_open(&h->show_record, h->fs.bio,
+                            bfs_freespace_allocator(&h->fs.freespace),
+                            &snap_dir, &snap_inodes);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    char namebuf[BFS_NAME_MAX + 1];
+    exam_next_ctx_t ectx = { .skip_count = resume ? 0 : last_key,
+                             .name_out = namebuf };
+    err = bfs_dir_scan_cursor_pos(&snap_dir, NULL, BFS_ROOT_INO,
+                                  resume ? &h->show_position : NULL,
+                                  exam_next_pos_cb, &ectx);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    if (ectx.got_entry) {
+        bfs_inode_t inode;
+        err = bfs_inode_read(&snap_inodes, ectx.ino_out, &inode);
+        if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+        uint64_t size = ((uint64_t)bfs_be32(inode.size_hi) << 32) |
+                        bfs_be32(inode.size_lo);
+
+        memset(outbuf, 0, BFS_SNAPSHOT_ENTRY_SIZE);
+        outbuf[0] = (ectx.type_out == BFS_INODE_DIR) ? 'D' : 'F';
+        outbuf[1] = (char)ectx.name_len;
+        memcpy(outbuf + 2, namebuf, ectx.name_len);
+        bfs_store_be32(outbuf + BFS_SNAPSHOT_ENTRY_META_OFFSET,
+                       (uint32_t)(size >> 32));
+        bfs_store_be32(outbuf + BFS_SNAPSHOT_ENTRY_META_OFFSET + 4,
+                       (uint32_t)size);
+        bfs_store_be32(outbuf + BFS_SNAPSHOT_ENTRY_META_OFFSET + 8,
+                       bfs_be32(inode.protection));
+        bfs_store_be32(outbuf + BFS_SNAPSHOT_ENTRY_META_OFFSET + 12,
+                       bfs_be16(inode.modify_days));
+        bfs_store_be32(outbuf + BFS_SNAPSHOT_ENTRY_META_OFFSET + 16,
+                       bfs_be16(inode.modify_mins));
+        bfs_store_be32(outbuf + BFS_SNAPSHOT_ENTRY_META_OFFSET + 20,
+                       bfs_be16(inode.modify_ticks));
+        result->value = DOSTRUE;
+        h->show_position = ectx.pos_out;
+        h->show_key = last_key + 1;
+        result->secondary = (LONG)h->show_key;
+    } else {
+        result->secondary = 0;
+    }
+}
+
+static void PacketRenameDisk(struct DosPacket *pkt, struct bfs_handler *h,
+                             packet_result_t *result)
+{
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    UBYTE *bname = (UBYTE *)BADDR(pkt->dp_Arg1);
+    uint32_t nlen = BstrLength(bname, BFS_VOLNAME_MAX);
+    if (nlen == 0 || nlen >= BFS_VOLNAME_MAX) {
+        result->secondary = ERROR_INVALID_COMPONENT_NAME; return;
+    }
+    UBYTE *new_node_name = AllocateBstr(BstrText(bname), nlen);
+    if (!new_node_name) { result->secondary = ERROR_NO_FREE_STORE; return; }
+
+    memset(h->fs.txn.sb_new.volname, 0, BFS_VOLNAME_MAX);
+    memcpy(h->fs.txn.sb_new.volname, BstrText(bname), nlen);
+    bfs_err_t err = bfs_fs_sync(&h->fs);
+    bool committed = memcmp(h->fs.txn.sb.volname, BstrText(bname), nlen) == 0 &&
+                     h->fs.txn.sb.volname[nlen] == 0;
+    if (committed && h->volnode) {
+        ReplaceVolumeNodeName(h, new_node_name);
+        new_node_name = NULL;
+    }
+    if (new_node_name) FreeVec(new_node_name);
+    if (err != BFS_OK) {
+        if (!committed) h->fs.txn.sb_new = h->fs.txn.sb;
+        result->secondary = Pfs4ToDosError(err);
+        return;
+    }
+    result->value = DOSTRUE;
+    result->secondary = 0;
+}
+
+static void PacketFormat(struct DosPacket *pkt, struct bfs_handler *h,
+                         packet_result_t *result)
+{
+    h->show_key = 0;
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    /* Formatting replaces older BFS formats, never a newer one. */
+    if (h->mount_error == BFS_ERR_UNSUPPORTED && !h->format_replaceable) {
+        ReportFormatError(h, pkt->dp_Port);
+        result->secondary = Pfs4ToDosError(h->mount_error); return;
+    }
+    if (HandlerIsInUse(h)) { result->secondary = ERROR_OBJECT_IN_USE; return; }
+    UBYTE *bname = (UBYTE *)BADDR(pkt->dp_Arg1);
+    uint32_t nlen = BstrLength(bname, BFS_VOLNAME_MAX);
+    if (nlen == 0 || nlen >= BFS_VOLNAME_MAX) {
+        result->secondary = ERROR_INVALID_COMPONENT_NAME; return;
+    }
+    char volname[BFS_VOLNAME_MAX];
+    memcpy(volname, BstrText(bname), nlen);
+    volname[nlen] = 0;
+
+    /* Check the proposed geometry before unmounting or changing the cache. */
+    amiga_bio_t *ab = (amiga_bio_t *)(h + 1);
+    amiga_bio_t proposed = *ab;
+    bfs_err_t err = bfs_amiga_bio_set_blocksize(&proposed, 4096);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    if (h->fs.mounted) err = bfs_fs_unmount(&h->fs);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    h->dirty = false;
+    h->notify_pending = false;
+    RemoveVolumeNode(h);
+    /* Set block size to 4096 (BFS default) and reinit cache */
+    ab->base.block_size = proposed.base.block_size;
+    ab->base.block_count = proposed.base.block_count;
+    bfs_cache_destroy(&h->cache);
+    err = InitNodeCache(h, ab);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    err = bfs_fs_format(&h->cache.bio, volname, 0);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    memset(&h->fs, 0, sizeof(h->fs));
+    bfs_cache_invalidate(&h->cache);
+    err = bfs_fs_mount(&h->fs, &h->cache.bio);
+    SetMountError(h, err, &h->fs.txn.sb);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    ApplyNameLimit(h);
+    h->volnode = RegisterVolumeNode(h, volname);
+    if (!h->volnode) {
+        result->secondary = IoErr() ? IoErr() : ERROR_NO_FREE_STORE;
+        bfs_fs_abandon(&h->fs);
+        bfs_cache_destroy(&h->cache);
+        return;
+    }
+    h->media_changed = false;
+    result->value = DOSTRUE;
+    result->secondary = 0;
+}
+
+static void PacketFhFromLock(struct DosPacket *pkt, struct bfs_handler *h,
+                             packet_result_t *result)
+{
+    struct FileHandle *fh = (struct FileHandle *)BADDR(pkt->dp_Arg1);
+    bfs_lock_t *lk = (bfs_lock_t *)BADDR(pkt->dp_Arg2);
+    if (!fh || !lk) { result->secondary = ERROR_REQUIRED_ARG_MISSING; return; }
+    if (!LockIsOwned(h, lk)) { result->secondary = ERROR_INVALID_LOCK; return; }
+    if (lk->type != BFS_INODE_FILE && lk->type != BFS_INODE_HARDLINK) {
+        result->secondary = ERROR_OBJECT_WRONG_TYPE; return;
+    }
+
+    bfs_open_file_t *open_file = AllocateOpenFile();
+    if (!open_file) { result->secondary = ERROR_NO_FREE_STORE; return; }
+    bfs_err_t err = bfs_file_open(&open_file->file, &h->fs, lk->ino);
+    if (err != BFS_OK) {
+        FreeVec(open_file);
+        result->secondary = Pfs4ToDosError(err);
+        return;
+    }
+    LONG access = lk->fl.fl_Access;
+    uint32_t parent_ino = lk->parent_ino;
+    uint32_t type = lk->type;
+    if (!FreeLock(h, lk)) {
+        FreeVec(open_file);
+        result->secondary = ERROR_INVALID_LOCK;
+        return;
+    }
+    TrackOpenFile(h, open_file, access, parent_ino, type);
+    fh->fh_Arg1 = BFS_PACKET_PTR(&open_file->file);
+    result->value = DOSTRUE;
+    result->secondary = 0;
+}
+
+static void PacketExamineFh(struct DosPacket *pkt, struct bfs_handler *h,
+                            packet_result_t *result)
+{
+    bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
+    struct FileInfoBlock *fib = (struct FileInfoBlock *)BADDR(pkt->dp_Arg2);
+    if (!FindOpenFile(h, f) || !pkt->dp_Arg2) {
+        result->secondary = ERROR_REQUIRED_ARG_MISSING; return;
+    }
+
+    bfs_inode_t inode;
+    bfs_err_t err = bfs_inode_read(&h->fs.inode_tree, f->inode_nr, &inode);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    uint64_t size = ((uint64_t)bfs_be32(inode.size_hi) << 32) | bfs_be32(inode.size_lo);
+    uint32_t type = bfs_be32(inode.type);
+    /* Objects in use cannot be renamed, so the parent recorded at open
+     * still holds the name. */
+    char name[BFS_NAME_MAX + 1];
+    uint8_t name_len = 0;
+    err = NameForObject(h, f->inode_nr, ((bfs_open_file_t *)f)->parent_ino,
+                        name, &name_len);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    FillFib(fib, name, name_len, f->inode_nr, type, size, bfs_be32(inode.protection), &inode);
+    if (pkt->dp_Type == BFS_ACTION_EXAMINE_FH64) FillFib64(fib, size);
+    err = FillFibComment(h, fib, f->inode_nr, &inode);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    fib->fib_DiskKey = 0;
+    result->value = DOSTRUE;
+    result->secondary = 0;
+}
+
+static void PacketSetDate(struct DosPacket *pkt, struct bfs_handler *h,
+                          packet_result_t *result)
+{
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    char namebuf[BFS_NAME_MAX + 1];
+    uint8_t len;
+    uint32_t parent_ino;
+    bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg2,
+                                (BPTR)pkt->dp_Arg3, namebuf, &len,
+                                &parent_ino, h);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    uint32_t ino, type;
+    err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
+                         &ino, &type);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    bfs_inode_t inode;
+    err = bfs_inode_read(&h->fs.inode_tree, ino, &inode);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    LONG *ds = (LONG *)pkt->dp_Arg4; /* DateStamp: days, minute, tick */
+    if (!ds) { result->secondary = ERROR_REQUIRED_ARG_MISSING; return; }
+    inode.modify_days = bfs_be16((uint16_t)ds[0]);
+    inode.modify_mins = bfs_be16((uint16_t)ds[1]);
+    inode.modify_ticks = bfs_be16((uint16_t)ds[2]);
+
+    err = bfs_inode_write(&h->fs.inode_tree, ino, &inode);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    result->value = DOSTRUE;
+    result->secondary = 0;
+    h->dirty = true;
+    h->notify_pending = true;
+}
+
+static void PacketSetOwner(struct DosPacket *pkt, struct bfs_handler *h,
+                           packet_result_t *result)
+{
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    char namebuf[BFS_NAME_MAX + 1];
+    uint8_t len;
+    uint32_t parent_ino;
+    bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg2,
+                                (BPTR)pkt->dp_Arg3, namebuf, &len,
+                                &parent_ino, h);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    uint32_t ino, type;
+    err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
+                         &ino, &type);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    bfs_inode_t inode;
+    err = bfs_inode_read(&h->fs.inode_tree, ino, &inode);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+
+    uint32_t owner_info = (uint32_t)pkt->dp_Arg4;
+    inode.uid = bfs_be16((uint16_t)(owner_info >> 16));
+    inode.gid = bfs_be16((uint16_t)(owner_info & 0xFFFF));
+
+    err = bfs_inode_write(&h->fs.inode_tree, ino, &inode);
+    if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    result->value = DOSTRUE;
+    result->secondary = 0;
+    h->dirty = true;
+    h->notify_pending = true;
+}
+
+static void PacketCloseFile(struct DosPacket *pkt, struct bfs_handler *h,
+                            packet_result_t *result)
+{
+    bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
+    if (!FindOpenFile(h, f)) { result->secondary = ERROR_INVALID_LOCK; return; }
+    /* A partial block held for this handle is written now; delayed
+     * commits leave the rest of the change to the commit timer. */
+    bfs_err_t err = bfs_file_release_deferred(f);
+    if (err == BFS_OK && h->sync_commits) err = CommitDirty(h);
+    if (err == BFS_OK) SendPendingNotifications(h);
+    FreeOpenFile(h, f);
+    result->value = (err == BFS_OK) ? DOSTRUE : DOSFALSE;
+    result->secondary = Pfs4ToDosError(err);
+}
+
+static void PacketParent(struct DosPacket *pkt, struct bfs_handler *h,
+                         packet_result_t *result)
+{
+    bfs_lock_t *src = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
+    if (src && !LockIsOwned(h, src)) { result->secondary = ERROR_INVALID_LOCK; return; }
+    uint32_t src_ino = src ? src->ino : BFS_ROOT_INO;
+
+    if (src_ino == BFS_ROOT_INO) {
+        result->value = 0; /* NULL lock = root has no parent */
+        result->secondary = 0;
+        return;
+    }
+
+    uint32_t par = src ? src->parent_ino : BFS_ROOT_INO;
+    uint32_t grandparent = BFS_ROOT_INO;
+    if (par != BFS_ROOT_INO) {
+        bfs_err_t err = bfs_dir_parent_get(&h->fs.dir_tree, par,
+                                       &grandparent);
+        if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    }
+    bfs_lock_t *lk = MakeLock(h, par, BFS_INODE_DIR, SHARED_LOCK, grandparent);
+    if (!lk) { result->secondary = IoErr() ? IoErr() : ERROR_NO_FREE_STORE; return; }
+    result->value = BFS_PACKET_PTR(MKBADDR(lk));
+    result->secondary = 0;
+}
+
+static void PacketCopyDir(struct DosPacket *pkt, struct bfs_handler *h,
+                          packet_result_t *result)
+{
+    bfs_lock_t *src = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
+    if (src && !LockIsOwned(h, src)) { result->secondary = ERROR_INVALID_LOCK; return; }
+    if (!src) {
+        bfs_lock_t *lk = MakeLock(h, BFS_ROOT_INO, BFS_INODE_DIR, SHARED_LOCK, 0);
+        if (!lk) { result->secondary = IoErr() ? IoErr() : ERROR_NO_FREE_STORE; return; }
+        result->value = BFS_PACKET_PTR(MKBADDR(lk));
+    } else {
+        bfs_lock_t *lk = MakeLock(h, src->ino, src->type, src->fl.fl_Access, src->parent_ino);
+        if (!lk) { result->secondary = IoErr() ? IoErr() : ERROR_NO_FREE_STORE; return; }
+        result->value = BFS_PACKET_PTR(MKBADDR(lk));
+    }
+    result->secondary = 0;
+}
+
+static void PacketSetFileSize(struct DosPacket *pkt, struct bfs_handler *h,
+                              packet_result_t *result)
+{
+    result->value = -1;
+    if (h->write_protected) { result->secondary = ERROR_DISK_WRITE_PROTECTED; return; }
+    bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
+    LONG offset = pkt->dp_Arg2;
+    LONG mode = pkt->dp_Arg3;
+    bfs_open_file_t *open_file = FindOpenFile(h, f);
+    if (!open_file) {
+        result->secondary = ERROR_INVALID_LOCK; return;
+    }
+
+    uint64_t new_size;
+    result->secondary = ResizeFile(h, f, offset, mode, INT32_MAX, &new_size);
+    if (result->secondary) return;
+    result->value = (LONG)new_size;
+}
+
+static void PacketCommitMode(struct DosPacket *pkt, struct bfs_handler *h,
+                             packet_result_t *result)
+{
+    LONG mode = pkt->dp_Arg1;
+    if (mode != BFS_COMMIT_MODE_QUERY && mode != BFS_COMMIT_MODE_DELAYED &&
+        mode != BFS_COMMIT_MODE_SYNC) {
+        result->secondary = ERROR_BAD_NUMBER;
+        return;
+    }
+    if (mode == BFS_COMMIT_MODE_SYNC) {
+        bfs_err_t err = CommitDirty(h);
+        if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+        SendPendingNotifications(h);
+        h->sync_commits = true;
+    } else if (mode == BFS_COMMIT_MODE_DELAYED) {
+        h->sync_commits = false;
+    }
+    result->value = h->sync_commits ? BFS_COMMIT_MODE_SYNC : BFS_COMMIT_MODE_DELAYED;
+    result->secondary = 0;
+}
+
+static void PacketPointer64(struct DosPacket *pkt, struct bfs_handler *h,
+                            packet_result_t *result)
+{
+    bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
+    if (!FindOpenFile(h, f)) { result->secondary = ERROR_INVALID_LOCK; return; }
+    if (!pkt->dp_Arg2 || !pkt->dp_Arg4 ||
+        (pkt->dp_Arg2 & 1) || (pkt->dp_Arg4 & 1)) {
+        result->secondary = ERROR_BAD_NUMBER; return;
+    }
+    int64_t offset;
+    uint64_t value = f->offset;
+    /* MorphOS ABI supplies two aligned quadwords; destination is int64_t. */
+    memcpy(&offset, (const void *)pkt->dp_Arg2, sizeof(offset)); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    if (pkt->dp_Type == BFS_ACTION_SET_FILE_SIZE64) {
+        result->secondary = ResizeFile(h, f, offset, pkt->dp_Arg3, INT64_MAX, &value);
+    } else {
+        int mode = FileSeekMode(pkt->dp_Arg3);
+        if (mode < 0) { result->secondary = ERROR_BAD_NUMBER; return; }
+        int64_t position = bfs_file_seek(f, offset, mode);
+        result->secondary = position < 0 ? Pfs4ToDosError((bfs_err_t)position) : 0;
+    }
+    if (!result->secondary) {
+        /* The caller-owned output is exactly one ABI quadword. */
+        memcpy((void *)pkt->dp_Arg4, &value, sizeof(value)); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+        result->value = DOSTRUE;
+    }
+}
+
+#ifdef BFS_AROS
+static void PacketAros64(struct DosPacket *pkt, struct bfs_handler *h,
+                         packet_result_t *result)
+{
+    bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
+    result->value = pkt->dp_Type == BFS_ACTION_GET_FILE_POSITION64 ||
+           pkt->dp_Type == BFS_ACTION_GET_FILE_SIZE64 ? -1 : DOSFALSE;
+    if (!FindOpenFile(h, f)) { result->secondary = ERROR_INVALID_LOCK; return; }
+    if (pkt->dp_Type == BFS_ACTION_GET_FILE_POSITION64) {
+        result->value = (bfs_packet_word_t)f->offset;
+        result->secondary = 0;
+    } else if (pkt->dp_Type == BFS_ACTION_GET_FILE_SIZE64) {
+        result->value = (bfs_packet_word_t)f->size;
+        result->secondary = 0;
+    } else if (pkt->dp_Type == BFS_ACTION_CHANGE_FILE_SIZE64) {
+        uint64_t size;
+        result->secondary = ResizeFile(h, f, pkt->dp_Arg2, pkt->dp_Arg3, INT64_MAX, &size);
+        if (!result->secondary) result->value = DOSTRUE;
+    } else {
+        int mode = FileSeekMode(pkt->dp_Arg3);
+        if (mode < 0) { result->secondary = ERROR_BAD_NUMBER; return; }
+        int64_t position = bfs_file_seek(f, pkt->dp_Arg2, mode);
+        result->secondary = position < 0 ? Pfs4ToDosError((bfs_err_t)position) : 0;
+        if (!result->secondary) result->value = DOSTRUE;
+    }
+}
+#endif
+
+static void PacketParentFh(struct DosPacket *pkt, struct bfs_handler *h,
+                           packet_result_t *result)
+{
+    bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
+    bfs_open_file_t *open_file = FindOpenFile(h, f);
+    if (!open_file) { result->secondary = ERROR_INVALID_LOCK; return; }
+    uint32_t ino = f->inode_nr;
+    if (ino == BFS_ROOT_INO) { result->value = 0; result->secondary = 0; return; }
+
+    uint32_t par_ino = open_file->parent_ino;
+    uint32_t grandparent = BFS_ROOT_INO;
+    if (par_ino != BFS_ROOT_INO) {
+        bfs_err_t err = bfs_dir_parent_get(&h->fs.dir_tree, par_ino,
+                                       &grandparent);
+        if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    }
+
+    bfs_lock_t *lk = MakeLock(h, par_ino, BFS_INODE_DIR, SHARED_LOCK,
+                              grandparent);
+    if (!lk) { result->secondary = IoErr() ? IoErr() : ERROR_NO_FREE_STORE; return; }
+    result->value = BFS_PACKET_PTR(MKBADDR(lk));
+    result->secondary = 0;
+}
+
+static void PacketCopyDirFh(struct DosPacket *pkt, struct bfs_handler *h,
+                            packet_result_t *result)
+{
+    bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
+    bfs_open_file_t *open_file = FindOpenFile(h, f);
+    if (!open_file) { result->secondary = ERROR_INVALID_LOCK; return; }
+    bfs_lock_t *lk = MakeLock(h, f->inode_nr, open_file->type,
+                              SHARED_LOCK, open_file->parent_ino);
+    if (!lk) { result->secondary = IoErr() ? IoErr() : ERROR_NO_FREE_STORE; return; }
+    result->value = BFS_PACKET_PTR(MKBADDR(lk));
+    result->secondary = 0;
+}
+
+static LONG PacketFailureValue(LONG type)
+{
+    return type == ACTION_READ || type == ACTION_WRITE || type == ACTION_SEEK ||
+           type == ACTION_SET_FILE_SIZE || type == ACTION_READ_LINK ? -1 : DOSFALSE;
+}
+
+static void CompletePacketChanges(struct bfs_handler *h, LONG type, packet_result_t *result)
+{
+    /* Standalone metadata operations are complete here. In sync mode they
+     * are committed; file mutations wait for ACTION_END so rapid writes to
+     * one open handle share one transaction. */
+    if (h->dirty && result->secondary == 0 &&
+                    (type == ACTION_DELETE_OBJECT ||
+                     type == ACTION_CREATE_DIR ||
+                     type == ACTION_RENAME_OBJECT ||
+                     type == ACTION_MAKE_LINK ||
+                     type == ACTION_SET_COMMENT ||
+                     type == ACTION_SET_PROTECT ||
+                     type == ACTION_SET_DATE ||
+                     type == ACTION_SET_OWNER ||
+                     type == ACTION_RENAME_DISK ||
+                     type == ACTION_FORMAT)) {
+        bfs_err_t sync_err = h->sync_commits ? CommitDirty(h) : BFS_OK;
+        if (sync_err == BFS_OK) {
+            SendPendingNotifications(h);
+        } else {
+            result->value = DOSFALSE;
+            result->secondary = Pfs4ToDosError(sync_err);
+        }
+    }
+    if (h->reset_pending && h->dirty && result->secondary == 0) {
+        bfs_err_t reset_err = CommitDirty(h);
+        if (reset_err != BFS_OK) {
+            result->value = PacketFailureValue(type);
+            result->secondary = Pfs4ToDosError(reset_err);
+        }
+    }
+}
+
 #if defined(BFS_PERF_PROBE) || defined(BFS_TRACE)
 static void HandlePacketWork(struct DosPacket *pkt, struct bfs_handler *h)
 #else
 static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
 #endif
 {
-    bfs_packet_word_t res1 = (pkt->dp_Type == ACTION_READ || pkt->dp_Type == ACTION_WRITE ||
-                 pkt->dp_Type == ACTION_SEEK || pkt->dp_Type == ACTION_SET_FILE_SIZE ||
-                 pkt->dp_Type == ACTION_READ_LINK) ?
-                -1 : DOSFALSE;
-    bfs_packet_word_t res2 = ERROR_ACTION_NOT_KNOWN;
+    packet_result_t result;
+    result.value = PacketFailureValue(pkt->dp_Type);
+    result.secondary = ERROR_ACTION_NOT_KNOWN;
 
     if (h->snapshot_startup && SnapshotRejectsPacket(pkt->dp_Type)) {
-        res1 = DOSFALSE;
-        res2 = ERROR_DISK_WRITE_PROTECTED;
+        result.value = DOSFALSE;
+        result.secondary = ERROR_DISK_WRITE_PROTECTED;
         goto reply;
     }
 
@@ -2561,7 +3866,7 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         pkt->dp_Type != ACTION_FREE_LOCK &&
         pkt->dp_Type != ACTION_END &&
         pkt->dp_Type != ACTION_REMOVE_NOTIFY) {
-        res2 = h->mount_error != BFS_OK ? Pfs4ToDosError(h->mount_error) :
+        result.secondary = h->mount_error != BFS_OK ? Pfs4ToDosError(h->mount_error) :
                                         ERROR_NOT_A_DOS_DISK;
         ReportFormatError(h, pkt->dp_Port);
         goto reply;
@@ -2572,27 +3877,27 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
 #ifdef BFS_PERF_PROBE
     case BFS_ACTION_PERF_RESET:
         bfs_perf_probe_reset();
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
 
     case BFS_ACTION_PERF_READ: {
         bfs_perf_probe_snapshot_t *target =
             (bfs_perf_probe_snapshot_t *)pkt->dp_Arg1;
         if (!target) {
-            res2 = ERROR_REQUIRED_ARG_MISSING;
+            result.secondary = ERROR_REQUIRED_ARG_MISSING;
             break;
         }
         if (pkt->dp_Arg2 != (LONG)sizeof(*target)) {
-            res2 = ERROR_BAD_NUMBER;
+            result.secondary = ERROR_BAD_NUMBER;
             break;
         }
         bfs_perf_probe_snapshot_t snapshot = bfs_perf_probe_counters;
         snapshot.version = BFS_PERF_PROBE_VERSION;
         snapshot.size = (ULONG)sizeof(snapshot);
         *target = snapshot;
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
     }
 #ifdef BFS_PERF_WRITE_DETAIL
@@ -2600,18 +3905,18 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         bfs_write_probe_snapshot_t *target =
             (bfs_write_probe_snapshot_t *)pkt->dp_Arg1;
         if (!target) {
-            res2 = ERROR_REQUIRED_ARG_MISSING;
+            result.secondary = ERROR_REQUIRED_ARG_MISSING;
             break;
         }
         if (pkt->dp_Arg2 != (LONG)sizeof(*target)) {
-            res2 = ERROR_BAD_NUMBER;
+            result.secondary = ERROR_BAD_NUMBER;
             break;
         }
         *target = bfs_write_probe_counters;
         target->version = BFS_WRITE_PROBE_VERSION;
         target->size = (ULONG)sizeof(*target);
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
     }
 #endif
@@ -2620,25 +3925,25 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
 #ifdef BFS_TRACE
     case BFS_ACTION_TRACE_READ: {
         void *buffer = (void *)pkt->dp_Arg1;
-        if (!buffer) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
+        if (!buffer) { result.secondary = ERROR_REQUIRED_ARG_MISSING; break; }
         struct bfs_trace_state *t = TraceGet(h);
-        if (!t) { res2 = ERROR_NO_FREE_STORE; break; }
+        if (!t) { result.secondary = ERROR_NO_FREE_STORE; break; }
         if (pkt->dp_Arg2 < 0 ||
             !bfs_trace_ring_drain(&t->ring, buffer, (uint32_t)pkt->dp_Arg2)) {
-            res2 = ERROR_BAD_NUMBER;
+            result.secondary = ERROR_BAD_NUMBER;
             break;
         }
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
     }
 
     case BFS_ACTION_TRACE_RESET: {
         struct bfs_trace_state *t = TraceGet(h);
-        if (!t) { res2 = ERROR_NO_FREE_STORE; break; }
+        if (!t) { result.secondary = ERROR_NO_FREE_STORE; break; }
         bfs_trace_ring_reset(&t->ring);
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
     }
 #endif
@@ -2647,14 +3952,14 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         bfs_snapshot_capability_t *capability =
             (bfs_snapshot_capability_t *)pkt->dp_Arg1;
         if (!capability || pkt->dp_Arg2 < (LONG)sizeof(*capability)) {
-            res2 = ERROR_BAD_NUMBER;
+            result.secondary = ERROR_BAD_NUMBER;
             break;
         }
         capability->version = BFS_SNAPSHOT_STARTUP_VERSION;
         capability->flags = h->snapshot_startup ? BFS_SNAPSHOT_CAP_MOUNTED_VIEW
                                                  : BFS_SNAPSHOT_CAP_MOUNT_SOURCE;
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
     }
 
@@ -2663,11 +3968,11 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         const char *target = (const char *)pkt->dp_Arg2;
         LONG error = StartSnapshotHandler(h, snapshot_name, target);
         if (error) {
-            res2 = error;
+            result.secondary = error;
             break;
         }
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
     }
 
@@ -2679,560 +3984,116 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
             struct bfs_snapshot_pin *pin = *previous;
             if (pin->token == token && pin->startup == startup) {
                 DestroySnapshotPin(h, pin, previous);
-                res1 = DOSTRUE;
-                res2 = 0;
+                result.value = DOSTRUE;
+                result.secondary = 0;
                 goto reply;
             }
             previous = &pin->next;
         }
-        res2 = ERROR_OBJECT_NOT_FOUND;
+        result.secondary = ERROR_OBJECT_NOT_FOUND;
         break;
     }
 
     case BFS_ACTION_FORMAT_ERROR: {
         char *buffer = (char *)pkt->dp_Arg1;
         if (!buffer || pkt->dp_Arg2 < BFS_FORMAT_ERROR_MAX) {
-            res2 = ERROR_BAD_NUMBER;
+            result.secondary = ERROR_BAD_NUMBER;
             break;
         }
         /* Packet capacity was checked above; the source has exactly this size. */
         memcpy(buffer, h->format_error, BFS_FORMAT_ERROR_MAX); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
-        res1 = h->format_error[0] ? DOSTRUE : DOSFALSE;
-        res2 = h->format_error[0] && h->format_replaceable ? BFS_FORMAT_REPLACEABLE : 0;
+        result.value = h->format_error[0] ? DOSTRUE : DOSFALSE;
+        result.secondary = h->format_error[0] && h->format_replaceable ? BFS_FORMAT_REPLACEABLE : 0;
         break;
     }
 
-    case BFS_ACTION_CHECK: {
-        ULONG *summary = (ULONG *)pkt->dp_Arg1;
-        bfs_fsck_report_t report;
-        bfs_err_t err;
-
-        if (!summary || pkt->dp_Arg2 <
-                        (LONG)(BFS_CHECK_REPORT_WORDS * sizeof(*summary))) {
-            res2 = ERROR_BAD_NUMBER;
+    case BFS_ACTION_CHECK_MINIMUM: {
+        uint32_t bytes = bfs_check_minimum_bytes(&h->fs, BFS_CHECK_MAP_BYTES);
+        if (!bytes || bytes > INT32_MAX) {
+            result.secondary = ERROR_BAD_NUMBER;
             break;
         }
-
-        /* The handler processes packets serially. Scan a separate read-only
-         * mount so CHECK observes the last committed state without changing
-         * the live write transaction. Delayed changes are committed first so
-         * the check covers everything accepted so far. */
-        err = CommitDirty(h);
-        if (err != BFS_OK) {
-            res2 = Pfs4ToDosError(err);
-            break;
-        }
-        SendPendingNotifications(h);
-        /* A filesystem state is too large for the packet stack frame. */
-        bfs_fs_t *checked = AllocVec(sizeof(*checked), MEMF_CLEAR);
-        if (!checked) {
-            res2 = ERROR_NO_FREE_STORE;
-            break;
-        }
-        err = bfs_fs_mount_readonly(checked, &h->cache.bio);
-        if (err == BFS_OK) {
-            err = bfs_fs_check(checked, false, &report);
-            if (bfs_fs_unmount(checked) != BFS_OK && err == BFS_OK)
-                err = BFS_ERR_IO;
-        }
-        FreeVec(checked);
-        if (err != BFS_OK && err != BFS_ERR_CORRUPT) {
-            res2 = Pfs4ToDosError(err);
-            break;
-        }
-        summary[0] = report.errors;
-        summary[1] = report.warnings;
-        summary[2] = report.leaked_blocks;
-        summary[3] = report.repaired_blocks;
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = bytes;
+        result.secondary = 0;
         break;
     }
+
+    case BFS_ACTION_CHECK:
+        PacketCheck(pkt, h, &result);
+        break;
 
     /* ── LOCATE_OBJECT ─────────────────────────────────────── */
-    case ACTION_LOCATE_OBJECT: {
-        char namebuf[BFS_NAME_MAX + 1];
-        uint8_t len;
-        uint32_t parent_ino;
-        bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg1,
-                                    (BPTR)pkt->dp_Arg2, namebuf, &len,
-                                    &parent_ino, h);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        uint32_t ino, type;
-
-        uint32_t lock_parent = parent_ino;
-        if (len == 0) {
-            /* Empty final component refers to the resolved directory, not
-             * necessarily the original lock (e.g. '/', '//' or ':'). */
-            bfs_lock_t *parent_lock = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
-            if (parent_lock && parent_lock->ino == parent_ino) {
-                ino = parent_lock->ino;
-                type = parent_lock->type;
-                lock_parent = parent_lock->parent_ino;
-            } else {
-                ino = parent_ino;
-                type = BFS_INODE_DIR;
-                lock_parent = BFS_ROOT_INO;
-                if (ino != BFS_ROOT_INO) {
-                    err = bfs_dir_parent_get(&h->fs.dir_tree, ino,
-                                          &lock_parent);
-                    if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-                }
-            }
-        } else {
-            err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
-                                  &ino, &type);
-            if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-            /* A soft link is not locked itself; DOS follows it. */
-            if (type == BFS_INODE_SOFTLINK) { res2 = ERROR_IS_SOFT_LINK; break; }
-        }
-
-        bfs_lock_t *lk = MakeLock(h, ino, type, pkt->dp_Arg3, lock_parent);
-        if (!lk) { res2 = IoErr() ? IoErr() : ERROR_NO_FREE_STORE; break; }
-        res1 = BFS_PACKET_PTR(MKBADDR(lk));
-        res2 = 0;
+    case ACTION_LOCATE_OBJECT:
+        PacketLocateObject(pkt, h, &result);
         break;
-    }
 
     /* ── FREE_LOCK ─────────────────────────────────────────── */
     case ACTION_FREE_LOCK: {
         bfs_lock_t *lk = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
-        if (lk && !FreeLock(h, lk)) { res2 = ERROR_INVALID_LOCK; break; }
-        res1 = DOSTRUE;
-        res2 = 0;
+        if (lk && !FreeLock(h, lk)) { result.secondary = ERROR_INVALID_LOCK; break; }
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
     }
 
     /* ── FINDINPUT / FINDOUTPUT / FINDUPDATE ───────────────── */
     case ACTION_FINDINPUT:
     case ACTION_FINDOUTPUT:
-    case ACTION_FINDUPDATE: {
-        if (h->write_protected && pkt->dp_Type != ACTION_FINDINPUT) {
-            res2 = ERROR_DISK_WRITE_PROTECTED; break;
-        }
-        struct FileHandle *fh = (struct FileHandle *)BADDR(pkt->dp_Arg1);
-        if (!fh) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
-        char namebuf[BFS_NAME_MAX + 1];
-        uint8_t len;
-        uint32_t parent_ino;
-        uint32_t ino, type;
-        bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg2,
-                                    (BPTR)pkt->dp_Arg3, namebuf, &len,
-                                    &parent_ino, h);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        bfs_open_file_t *open_file = AllocateOpenFile();
-        if (!open_file) { res2 = ERROR_NO_FREE_STORE; break; }
-
-        err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
-                              &ino, &type);
-        BOOL existed = (err == BFS_OK);
-
-        if (err == BFS_ERR_NOTFOUND) {
-            if (pkt->dp_Type == ACTION_FINDOUTPUT ||
-                pkt->dp_Type == ACTION_FINDUPDATE) {
-                /* Create the file */
-                err = bfs_fs_reserve(&h->fs, 5);
-                if (err != BFS_OK) {
-                    FreeVec(open_file); res2 = Pfs4ToDosError(err); break;
-                }
-                err = bfs_fs_create_file_with_stamp(&h->fs, parent_ino, namebuf,
-                                                    len, SampleInodeStamp,
-                                                    NULL, &ino);
-                if (err != BFS_OK) {
-                    FreeVec(open_file); res2 = Pfs4ToDosError(err); break;
-                }
-                type = BFS_INODE_FILE;
-                h->dirty = true;
-                h->notify_pending = true;
-            } else {
-                FreeVec(open_file);
-                res2 = ERROR_OBJECT_NOT_FOUND;
-                break;
-            }
-        } else if (err != BFS_OK) {
-            FreeVec(open_file);
-            res2 = Pfs4ToDosError(err);
-            break;
-        }
-
-        /* A soft link is not opened itself; DOS follows it, also to create
-         * or truncate its target. */
-        if (type == BFS_INODE_SOFTLINK) {
-            FreeVec(open_file);
-            res2 = ERROR_IS_SOFT_LINK;
-            break;
-        }
-
-        if (type != BFS_INODE_FILE && type != BFS_INODE_HARDLINK) {
-            FreeVec(open_file);
-            res2 = ERROR_OBJECT_WRONG_TYPE;
-            break;
-        }
-
-        LONG access = pkt->dp_Type == ACTION_FINDOUTPUT ? EXCLUSIVE_LOCK : SHARED_LOCK;
-        if (InodeAccessConflicts(h, ino, access)) {
-            FreeVec(open_file);
-            res2 = ERROR_OBJECT_IN_USE;
-            break;
-        }
-
-        err = bfs_file_open(&open_file->file, &h->fs, ino);
-        if (err != BFS_OK) {
-            if (!existed) {
-                bfs_err_t cleanup_err = bfs_fs_delete_file(&h->fs, parent_ino, namebuf, len);
-                if (cleanup_err != BFS_OK) err = cleanup_err;
-            }
-            FreeVec(open_file);
-            res2 = Pfs4ToDosError(err);
-            break;
-        }
-        /* The check uses the inode the open just read, so the two agree and
-         * the packet reads the inode once. */
-        uint32_t mask = pkt->dp_Type == ACTION_FINDOUTPUT ?
-                        FIBF_DELETE | FIBF_WRITE : FIBF_READ;
-        res2 = ProtectionError(bfs_file_protection(&open_file->file), mask);
-        if (res2) { FreeVec(open_file); break; }
-        if (pkt->dp_Type == ACTION_FINDOUTPUT && existed) {
-            /* Existing file opened for output — truncate to 0 */
-            err = bfs_file_truncate(&open_file->file, 0);
-            if (err != BFS_OK) {
-                FreeVec(open_file);
-                res2 = Pfs4ToDosError(err);
-                break;
-            }
-            res2 = MarkFileChanged(h, ino);
-            if (res2) { FreeVec(open_file); break; }
-        }
-
-        TrackOpenFile(h, open_file, access, parent_ino, type);
-        fh->fh_Arg1 = BFS_PACKET_PTR(&open_file->file);
-        res1 = DOSTRUE;
-        res2 = 0;
+    case ACTION_FINDUPDATE:
+        PacketOpenFile(pkt, h, &result);
         break;
-    }
 
     /* ── READ ──────────────────────────────────────────────── */
-    case ACTION_READ: {
-        res1 = -1;
-        bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
-        void *buf = (void *)pkt->dp_Arg2;
-        LONG len = pkt->dp_Arg3;
-        if (!FindOpenFile(h, f) || len < 0 || (!buf && len != 0)) {
-            res1 = -1;
-            res2 = ERROR_BAD_NUMBER;
-            break;
-        }
-
-        /* The core checks FIBF_READ on the inode it refreshes for the read. */
-        int32_t n = bfs_file_read_checked(f, buf, (uint32_t)len, FIBF_READ);
-        if (n < 0) {
-            res1 = -1;
-            res2 = n == BFS_ERR_PROTECTED ? ERROR_READ_PROTECTED
-                                          : Pfs4ToDosError((bfs_err_t)n);
-        } else {
-            res1 = n;
-            res2 = 0;
-        }
+    case ACTION_READ:
+        PacketRead(pkt, h, &result);
         break;
-    }
 
     /* ── WRITE ─────────────────────────────────────────────── */
-    case ACTION_WRITE: {
-        res1 = -1;
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
-        void *buf = (void *)pkt->dp_Arg2;
-        LONG len = pkt->dp_Arg3;
-        bfs_open_file_t *open_file = FindOpenFile(h, f);
-        if (!open_file || len < 0 ||
-            (!buf && len != 0)) {
-            res1 = -1;
-            res2 = open_file ? ERROR_BAD_NUMBER : ERROR_INVALID_LOCK;
-            break;
-        }
-
-        /* The core checks FIBF_WRITE on the inode it refreshes for the write,
-         * so the packet needs no separate inode read. */
-        int32_t n = bfs_file_write_checked(f, buf, (uint32_t)len,
-                                          SampleInodeStamp, NULL, FIBF_ARCHIVE,
-                                          FIBF_WRITE);
-        if (n < 0) {
-            res1 = -1;
-            res2 = Pfs4ToDosError((bfs_err_t)n);
-        } else {
-            if (n > 0) {
-                h->dirty = true;
-                h->notify_pending = true;
-            }
-            res2 = 0;
-            res1 = n;
-        }
+    case ACTION_WRITE:
+        PacketWrite(pkt, h, &result);
         break;
-    }
 
     /* ── SEEK ──────────────────────────────────────────────── */
-    case ACTION_SEEK: {
-        res1 = -1;
-        bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
-        LONG offset = pkt->dp_Arg2;
-        LONG mode = pkt->dp_Arg3;
-        if (!FindOpenFile(h, f)) { res2 = ERROR_INVALID_LOCK; break; }
-
-        /* Return old position */
-        LONG old_pos = (LONG)f->offset;
-
-        /* Amiga seek modes: -1=BEGINNING, 0=CURRENT, 1=END */
-        int bfs_mode;
-        switch (mode) {
-        case OFFSET_BEGINNING: bfs_mode = BFS_SEEK_SET; break;
-        case OFFSET_CURRENT:   bfs_mode = BFS_SEEK_CUR; break;
-        case OFFSET_END:       bfs_mode = BFS_SEEK_END; break;
-        default:               res2 = ERROR_BAD_NUMBER; break;
-        }
-        if (res2 == ERROR_BAD_NUMBER) break;
-
-        int64_t new_pos = bfs_file_seek(f, (int64_t)offset, bfs_mode);
-        if (new_pos < 0) {
-            res1 = -1;
-            res2 = ERROR_SEEK_ERROR;
-        } else {
-            res1 = old_pos;
-            res2 = 0;
-        }
+    case ACTION_SEEK:
+        PacketSeek(pkt, h, &result);
         break;
-    }
 
     /* ── END (close file) ──────────────────────────────────── */
-    case ACTION_END: {
-        bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
-        if (!FindOpenFile(h, f)) { res2 = ERROR_INVALID_LOCK; break; }
-        /* A partial block held for this handle is written now; delayed
-         * commits leave the rest of the change to the commit timer. */
-        bfs_err_t err = bfs_file_release_deferred(f);
-        if (err == BFS_OK && h->sync_commits) err = CommitDirty(h);
-        if (err == BFS_OK) SendPendingNotifications(h);
-        FreeOpenFile(h, f);
-        res1 = (err == BFS_OK) ? DOSTRUE : DOSFALSE;
-        res2 = Pfs4ToDosError(err);
+    case ACTION_END:
+        PacketCloseFile(pkt, h, &result);
         break;
-    }
 
     /* ── CREATE_DIR ────────────────────────────────────────── */
-    case ACTION_CREATE_DIR: {
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        char namebuf[BFS_NAME_MAX + 1];
-        uint8_t len;
-        uint32_t parent_ino;
-        bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg1,
-                                    (BPTR)pkt->dp_Arg2, namebuf, &len,
-                                    &parent_ino, h);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        bfs_lock_t *lk = (bfs_lock_t *)AllocVec(sizeof(bfs_lock_t), MEMF_CLEAR);
-        if (!lk) { res2 = ERROR_NO_FREE_STORE; break; }
-        err = bfs_fs_reserve(&h->fs, 5);
-        if (err != BFS_OK) {
-            FreeVec(lk); res2 = Pfs4ToDosError(err); break;
-        }
-        uint32_t ino;
-        err = bfs_fs_mkdir(&h->fs, parent_ino, namebuf, len, &ino);
-        if (err != BFS_OK) {
-            FreeVec(lk); res2 = Pfs4ToDosError(err); break;
-        }
-
-        AttachLock(h, lk, ino, BFS_INODE_DIR, SHARED_LOCK, parent_ino);
-        res1 = BFS_PACKET_PTR(MKBADDR(lk));
-        res2 = 0;
-        h->dirty = true;
-        h->notify_pending = true;
+    case ACTION_CREATE_DIR:
+        PacketCreateDir(pkt, h, &result);
         break;
-    }
 
     /* ── DELETE_OBJECT ─────────────────────────────────────── */
-    case ACTION_DELETE_OBJECT: {
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        res2 = Pfs4ToDosError(bfs_fs_reserve(&h->fs, 10));
-        if (res2) break;
-        char namebuf[BFS_NAME_MAX + 1];
-        uint8_t len;
-        uint32_t parent_ino;
-        bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg1,
-                                    (BPTR)pkt->dp_Arg2, namebuf, &len,
-                                    &parent_ino, h);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        /* One lookup in the core; the guard refuses an object in use, and the
-         * core checks FIBF_DELETE on the inode it reads anyway. */
-        delete_guard_t guard = { h, false };
-        err = bfs_fs_delete_object_checked(&h->fs, parent_ino, namebuf, len,
-                                           FIBF_DELETE, DeleteGuard, &guard);
-        if (guard.in_use) { res2 = ERROR_OBJECT_IN_USE; break; }
-        if (err == BFS_ERR_PROTECTED) { res2 = ERROR_DELETE_PROTECTED; break; }
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        res1 = DOSTRUE;
-        res2 = 0;
-        h->dirty = true;
-        h->notify_pending = true;
+    case ACTION_DELETE_OBJECT:
+        PacketDeleteObject(pkt, h, &result);
         break;
-    }
 
     /* ── RENAME_OBJECT ─────────────────────────────────────── */
-    case ACTION_RENAME_OBJECT: {
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        res2 = Pfs4ToDosError(bfs_fs_reserve(&h->fs, 8));
-        if (res2) break;
-        char old_name[BFS_NAME_MAX + 1], new_name[BFS_NAME_MAX + 1];
-        uint8_t old_len, new_len;
-        uint32_t old_parent, new_parent;
-        bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg1,
-                                    (BPTR)pkt->dp_Arg2, old_name, &old_len,
-                                    &old_parent, h);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        err = ResolvePath((BPTR)pkt->dp_Arg3, (BPTR)pkt->dp_Arg4,
-                          new_name, &new_len, &new_parent, h);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        uint32_t ino;
-        err = bfs_dir_lookup(&h->fs.dir_tree, old_parent, old_name,
-                             old_len, &ino, NULL);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        if (InodeIsInUse(h, ino)) { res2 = ERROR_OBJECT_IN_USE; break; }
-
-        err = bfs_fs_rename(&h->fs, old_parent, old_name, old_len,
-                            new_parent, new_name, new_len);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        res1 = DOSTRUE;
-        res2 = 0;
-        h->dirty = true;
-        h->notify_pending = true;
+    case ACTION_RENAME_OBJECT:
+        PacketRenameObject(pkt, h, &result);
         break;
-    }
 
     /* ── EXAMINE_OBJECT ────────────────────────────────────── */
     case BFS_ACTION_EXAMINE_OBJECT64:
-    case ACTION_EXAMINE_OBJECT: {
-        bfs_lock_t *lk = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
-        struct FileInfoBlock *fib = (struct FileInfoBlock *)BADDR(pkt->dp_Arg2);
-        if (!lk || !pkt->dp_Arg2) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
-        if (!LockIsOwned(h, lk)) { res2 = ERROR_INVALID_LOCK; break; }
-
-        uint64_t size = 0;
-        uint32_t prot = 0;
-        bfs_inode_t inode;
-        bfs_err_t err = bfs_inode_read(&h->fs.inode_tree, lk->ino, &inode);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        size = ((uint64_t)bfs_be32(inode.size_hi) << 32) | bfs_be32(inode.size_lo);
-        prot = bfs_be32(inode.protection);
-
-        char name[BFS_NAME_MAX + 1];
-        uint8_t name_len;
-        err = NameForLock(h, lk, name, &name_len);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        FillFib(fib, name, name_len, lk->ino, lk->type, size, prot,
-                &inode);
-        if (pkt->dp_Type == BFS_ACTION_EXAMINE_OBJECT64) FillFib64(fib, size);
-        err = FillFibComment(h, fib, lk->ino, &inode);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        /* Store scan index 0 in fib_DiskKey for EXAMINE_NEXT */
-        fib->fib_DiskKey = 0;
-        res1 = DOSTRUE;
-        res2 = 0;
+    case ACTION_EXAMINE_OBJECT:
+        PacketExamineObject(pkt, h, &result);
         break;
-    }
 
     /* ── EXAMINE_NEXT ──────────────────────────────────────── */
     case BFS_ACTION_EXAMINE_NEXT64:
-    case ACTION_EXAMINE_NEXT: {
-        bfs_lock_t *lk = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
-        struct FileInfoBlock *fib = (struct FileInfoBlock *)BADDR(pkt->dp_Arg2);
-        if (!lk || !pkt->dp_Arg2) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
-        if (!LockIsOwned(h, lk)) { res2 = ERROR_INVALID_LOCK; break; }
-
-        char namebuf[BFS_NAME_MAX + 1];
-        uint32_t position = (uint32_t)fib->fib_DiskKey;
-#ifdef BFS_TRACE
-        TraceCallBegin(h, lk, BFS_TRACE_EV_EXNEXT, position == 0, false, NULL);
-#endif
-        exam_next_ctx_t ctx;
-        ctx.seen = 0;
-        ctx.name_out = namebuf;
-        ctx.got_entry = false;
-
-        bool fallback;
-        bool consumed_stop = true;
-        bfs_err_t err;
-        const exnext_entry_t *entry = ExNextEntry(h, lk, position, &err, &fallback);
-        if (fallback) {
-            err = ScanDirectoryFrom(h, lk, position, exam_next_pos_cb, &ctx,
-                                    &ctx.skip_count, true);
-            CursorClearConsumedStop(lk);
-        } else if (entry) {
-            const exnext_batch_t *b = lk->cursor->batch;
-            ctx.got_entry = true;
-            ctx.name_len = entry->name_len;
-            ctx.ino_out = entry->ino;
-            ctx.type_out = entry->type;
-            ctx.pos_out = entry->pos;
-            consumed_stop = b->next == b->count && b->stopped_at_last;
-        }
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        if (!ctx.got_entry) {
-            res2 = ERROR_NO_MORE_ENTRIES;
-            break;
-        }
-
-        /* Read inode for size, protection, dates */
-        /* A batch entry serves its name and inode copy in place. */
-        bfs_inode_t en_inode;
-        const bfs_inode_t *inode = &en_inode;
-        const char *en_name = entry ? entry->name : namebuf;
-        uint64_t en_size = 0; uint32_t en_prot = 0;
-        err = entry ? ExNextInode(h, lk->cursor->batch, entry, &en_inode, &inode)
-                    : bfs_inode_read(&h->fs.inode_tree, ctx.ino_out, &en_inode);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        en_size = ((uint64_t)bfs_be32(inode->size_hi) << 32) | bfs_be32(inode->size_lo);
-        en_prot = bfs_be32(inode->protection);
-        FillFib(fib, en_name, ctx.name_len, ctx.ino_out, ctx.type_out, en_size, en_prot, inode);
-        if (pkt->dp_Type == BFS_ACTION_EXAMINE_NEXT64) FillFib64(fib, en_size);
-        err = FillFibComment(h, fib, ctx.ino_out, inode);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        CursorRemember(lk, position + 1, &ctx.pos_out, consumed_stop);
-        fib->fib_DiskKey = (LONG)(position + 1);
-        res1 = DOSTRUE;
-        res2 = 0;
+    case ACTION_EXAMINE_NEXT:
+        PacketExamineNext(pkt, h, &result);
         break;
-    }
 
     /* ── SET_PROTECT ───────────────────────────────────────── */
-    case ACTION_SET_PROTECT: {
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        /* dp_Arg1=unused, dp_Arg2=lock, dp_Arg3=name(BSTR), dp_Arg4=mask */
-        char namebuf[BFS_NAME_MAX + 1];
-        uint8_t len;
-        uint32_t parent_ino;
-        bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg2,
-                                    (BPTR)pkt->dp_Arg3, namebuf, &len,
-                                    &parent_ino, h);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        uint32_t ino, type;
-        err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
-                             &ino, &type);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        bfs_inode_t inode;
-        err = bfs_inode_read(&h->fs.inode_tree, ino, &inode);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        inode.protection = bfs_be32((uint32_t)pkt->dp_Arg4);
-        err = bfs_inode_write(&h->fs.inode_tree, ino, &inode);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        res1 = DOSTRUE;
-        res2 = 0;
-        h->dirty = true;
-        h->notify_pending = true;
+    case ACTION_SET_PROTECT:
+        PacketSetProtect(pkt, h, &result);
         break;
-    }
 
     /* ── SAME_LOCK ─────────────────────────────────────────── */
     case ACTION_SAME_LOCK: {
@@ -3240,492 +4101,119 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         bfs_lock_t *lock2 = (bfs_lock_t *)BADDR(pkt->dp_Arg2);
         if ((lock1 && !LockIsOwned(h, lock1)) ||
             (lock2 && !LockIsOwned(h, lock2))) {
-            res2 = ERROR_INVALID_LOCK; break;
+            result.secondary = ERROR_INVALID_LOCK; break;
         }
         uint32_t ino1 = LockIno((BPTR)pkt->dp_Arg1);
         uint32_t ino2 = LockIno((BPTR)pkt->dp_Arg2);
         /* The packet is Boolean; dos.library translates it to LOCK_* codes. */
-        res1 = (ino1 == ino2) ? DOSTRUE : DOSFALSE;
-        res2 = 0;
+        result.value = (ino1 == ino2) ? DOSTRUE : DOSFALSE;
+        result.secondary = 0;
         break;
     }
 
     /* ── IS_FILESYSTEM ─────────────────────────────────────── */
     case ACTION_IS_FILESYSTEM:
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
 
     /* ── DISK_INFO ─────────────────────────────────────────── */
-    case ACTION_DISK_INFO: {
-        struct InfoData *id = (struct InfoData *)BADDR(pkt->dp_Arg1);
-        if (id) {
-            bfs_bio_t *bio = (bfs_bio_t *)(h + 1);
-            memset(id, 0, sizeof(*id));
-            id->id_NumSoftErrors = 0;
-            id->id_UnitNumber = 0;
-            id->id_DiskState = h->fs.mounted ?
-                (h->write_protected ? ID_WRITE_PROTECTED : ID_VALIDATED) :
-                ID_VALIDATING;
-            id->id_NumBlocks = bio->block_count;
-            id->id_NumBlocksUsed = h->fs.mounted ?
-                (bio->block_count - bfs_freespace_free_blocks(&h->fs.freespace)) : 0;
-            id->id_BytesPerBlock = bio->block_size;
-            id->id_DiskType = h->fs.mounted ? BFS_SB_MAGIC : ID_UNREADABLE_DISK;
-            id->id_VolumeNode = MKBADDR(h->volnode);
-            id->id_InUse = DOSTRUE;
-            res1 = DOSTRUE;
-            res2 = 0;
-        } else {
-            res2 = ERROR_REQUIRED_ARG_MISSING;
-        }
+    case ACTION_DISK_INFO:
+    case ACTION_INFO:
+        PacketInfo(pkt, h, &result);
         break;
-    }
 
     /* ── PARENT ────────────────────────────────────────────── */
-    case ACTION_PARENT: {
-        bfs_lock_t *src = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
-        if (src && !LockIsOwned(h, src)) { res2 = ERROR_INVALID_LOCK; break; }
-        uint32_t src_ino = src ? src->ino : BFS_ROOT_INO;
-
-        if (src_ino == BFS_ROOT_INO) {
-            res1 = 0; /* NULL lock = root has no parent */
-            res2 = 0;
-            break;
-        }
-
-        uint32_t par = src ? src->parent_ino : BFS_ROOT_INO;
-        uint32_t grandparent = BFS_ROOT_INO;
-        if (par != BFS_ROOT_INO) {
-            bfs_err_t err = bfs_dir_parent_get(&h->fs.dir_tree, par,
-                                           &grandparent);
-            if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        }
-        bfs_lock_t *lk = MakeLock(h, par, BFS_INODE_DIR, SHARED_LOCK, grandparent);
-        if (!lk) { res2 = IoErr() ? IoErr() : ERROR_NO_FREE_STORE; break; }
-        res1 = BFS_PACKET_PTR(MKBADDR(lk));
-        res2 = 0;
+    case ACTION_PARENT:
+        PacketParent(pkt, h, &result);
         break;
-    }
 
     /* ── INHIBIT ───────────────────────────────────────────── */
     case ACTION_INHIBIT: {
         /* Whoever inhibits the volume may read or replace it directly. */
         bfs_err_t err = pkt->dp_Arg1 ? CommitDirty(h) : BFS_OK;
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
+        if (err != BFS_OK) { result.secondary = Pfs4ToDosError(err); break; }
         SendPendingNotifications(h);
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
     }
 
     /* ── ACTION_MAKE_LINK (hard/soft links) ────────────────── */
-    case ACTION_MAKE_LINK: {
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        char namebuf[BFS_NAME_MAX + 1];
-        uint8_t len;
-        uint32_t parent_ino;
-        bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg1,
-                                    (BPTR)pkt->dp_Arg2, namebuf, &len,
-                                    &parent_ino, h);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        LONG soft_flag = pkt->dp_Arg4;
-
-        if (soft_flag == 0) {
-            if (!pkt->dp_Arg3) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
-            bfs_lock_t *target = (bfs_lock_t *)BADDR(pkt->dp_Arg3);
-            if (!LockIsOwned(h, target)) { res2 = ERROR_INVALID_LOCK; break; }
-            uint32_t target_ino = LockIno((BPTR)pkt->dp_Arg3);
-            err = bfs_fs_make_hardlink(&h->fs, parent_ino, namebuf, len,
-                                       target_ino);
-            if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        } else {
-            /* A soft link's target is a C string, not a BSTR (MakeLink
-             * passes "a pointer to a null-terminated path string"). The
-             * format stores at most UINT16_MAX bytes. */
-            const char *target = (const char *)pkt->dp_Arg3;
-            uint32_t target_len = target ? BoundedStringLength(target, UINT16_MAX + 1u) : 0;
-            if (target_len == 0) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
-            if (target_len > UINT16_MAX) { res2 = ERROR_LINE_TOO_LONG; break; }
-            err = bfs_fs_make_softlink(&h->fs, parent_ino, namebuf, len,
-                                       target, (uint16_t)target_len);
-            if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        }
-        res1 = DOSTRUE;
-        res2 = 0;
-        h->dirty = true;
-        h->notify_pending = true;
+    case ACTION_MAKE_LINK:
+        PacketMakeLink(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_READ_LINK ──────────────────────────────────── */
-    case ACTION_READ_LINK: {
-        /* dp_Arg1=lock, dp_Arg2=path (C string), dp_Arg3=buffer, dp_Arg4=size.
-         * The soft link is the last component of path, or the directory
-         * component at which another packet reported ERROR_IS_SOFT_LINK.
-         * Res1 is the length of the path that replaces it, -1 on error, or
-         * -2 if the buffer is too small; dos.library then retries with a
-         * larger buffer. */
-        const char *path = (const char *)pkt->dp_Arg2;
-        if (!path) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
-        uint32_t path_len = BoundedStringLength(path, BFS_NAME_MAX + 1);
-        if (path_len > BFS_NAME_MAX) { res2 = ERROR_LINE_TOO_LONG; break; }
-        char *buf = (char *)pkt->dp_Arg3;
-        LONG bufsize = pkt->dp_Arg4;
-        if (!buf || bufsize <= 0) { res2 = ERROR_BAD_NUMBER; break; }
-
-        uint32_t parent_ino;
-        const char *link;
-        uint8_t remaining;
-        bfs_err_t err = WalkPath((BPTR)pkt->dp_Arg1, path, (uint8_t)path_len,
-                                 &parent_ino, &link, &remaining, h);
-        uint8_t link_len = remaining;
-        if (err == HANDLER_ERR_IS_SOFT_LINK) {
-            link_len = 0;
-            while (link_len < remaining && link[link_len] != '/') link_len++;
-        } else if (err != BFS_OK) {
-            res2 = Pfs4ToDosError(err);
-            break;
-        } else if (link_len && link[link_len - 1] == '/') {
-            link_len--;
-        }
-        if (link_len == 0) { res2 = ERROR_OBJECT_WRONG_TYPE; break; }
-        uint32_t ino, type;
-        err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, link, link_len,
-                             &ino, &type);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        if (type != BFS_INODE_SOFTLINK) { res2 = ERROR_OBJECT_WRONG_TYPE; break; }
-
-        const char *rest = link + link_len;
-        soft_link_request_t request = {
-            path, (uint32_t)(link - path), rest, (uint32_t)(path + path_len - rest)
-        };
-        LONG error = 0;
-        LONG n = ComposeSoftLinkPath(h, ino, &request, buf, bufsize, &error);
-        res1 = n;
-        res2 = n == -2 ? ERROR_LINE_TOO_LONG : error;
+    case ACTION_READ_LINK:
+        PacketReadLink(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_SET_COMMENT ────────────────────────────────── */
-    case ACTION_SET_COMMENT: {
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        char namebuf[BFS_NAME_MAX + 1];
-        uint8_t len;
-        uint32_t parent_ino;
-        bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg2,
-                                    (BPTR)pkt->dp_Arg3, namebuf, &len,
-                                    &parent_ino, h);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        uint32_t ino, type;
-        err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
-                             &ino, &type);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        UBYTE *bcomment = (UBYTE *)BADDR(pkt->dp_Arg4);
-        if (!bcomment) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
-        uint32_t clen = BstrLength(bcomment, 80);
-        if (clen > 79) { res2 = ERROR_COMMENT_TOO_BIG; break; }
-        err = bfs_fs_set_comment(&h->fs, ino, (const char *)BstrText(bcomment), clen);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        res1 = DOSTRUE;
-        res2 = 0;
-        h->dirty = true;
-        h->notify_pending = true;
+    case ACTION_SET_COMMENT:
+        PacketSetComment(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_SET_FILE_SIZE ──────────────────────────────── */
-    case ACTION_SET_FILE_SIZE: {
-        res1 = -1;
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
-        LONG offset = pkt->dp_Arg2;
-        LONG mode = pkt->dp_Arg3;
-        bfs_open_file_t *open_file = FindOpenFile(h, f);
-        if (!open_file) {
-            res2 = ERROR_INVALID_LOCK; break;
-        }
-
-        uint64_t new_size;
-        res2 = ResizeFile(h, f, offset, mode, INT32_MAX, &new_size);
-        if (res2) break;
-        res1 = (LONG)new_size;
+    case ACTION_SET_FILE_SIZE:
+        PacketSetFileSize(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_COPY_DIR ───────────────────────────────────── */
-    case ACTION_COPY_DIR: {
-        bfs_lock_t *src = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
-        if (src && !LockIsOwned(h, src)) { res2 = ERROR_INVALID_LOCK; break; }
-        if (!src) {
-            bfs_lock_t *lk = MakeLock(h, BFS_ROOT_INO, BFS_INODE_DIR, SHARED_LOCK, 0);
-            if (!lk) { res2 = IoErr() ? IoErr() : ERROR_NO_FREE_STORE; break; }
-            res1 = BFS_PACKET_PTR(MKBADDR(lk));
-        } else {
-            bfs_lock_t *lk = MakeLock(h, src->ino, src->type, src->fl.fl_Access, src->parent_ino);
-            if (!lk) { res2 = IoErr() ? IoErr() : ERROR_NO_FREE_STORE; break; }
-            res1 = BFS_PACKET_PTR(MKBADDR(lk));
-        }
-        res2 = 0;
+    case ACTION_COPY_DIR:
+        PacketCopyDir(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_EXAMINE_ALL ────────────────────────────────── */
-    case ACTION_EXAMINE_ALL: {
-        bfs_lock_t *lk = (bfs_lock_t *)BADDR(pkt->dp_Arg1);
-        UBYTE *buffer = (UBYTE *)pkt->dp_Arg2;
-        LONG bufsize = pkt->dp_Arg3;
-        LONG type = pkt->dp_Arg4;
-        struct ExAllControl *eac = (struct ExAllControl *)pkt->dp_Arg5;
-        if (!lk || !buffer || !eac) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
-        if (!LockIsOwned(h, lk)) { res2 = ERROR_INVALID_LOCK; break; }
-        if (lk->type != BFS_INODE_DIR) { res2 = ERROR_OBJECT_WRONG_TYPE; break; }
-        /* Let dos.library's ExNext fallback invoke optional caller hooks. */
-        if (eac->eac_MatchFunc) { res2 = ERROR_ACTION_NOT_KNOWN; break; }
-        if (bufsize < (LONG)sizeof(struct ExAllData) ||
-            type < ED_NAME || type > ED_COMMENT) {
-            res2 = ERROR_BAD_NUMBER; break;
-        }
-
-#ifdef BFS_TRACE
-        TraceCallBegin(h, lk, BFS_TRACE_EV_EXALL, (uint32_t)eac->eac_LastKey == 0,
-                       eac->eac_MatchString != NULL, eac);
-#endif
-        eac->eac_Entries = 0;
-        exall_optimized_ctx_t ectx = {
-            .h = h, .eac = eac, .buffer = buffer, .pos = buffer,
-            .end = buffer + bufsize, .type = type, .lock = lk,
-            .seen = 0, .position = (uint32_t)eac->eac_LastKey,
-            .last_ead = NULL, .overflow = false, .err = BFS_OK,
-            .have_last = false
-        };
-
-        CursorClearConsumedStop(lk);
-        ExNextBatchDrop(lk);
-        bfs_err_t err;
-        exall_batch_t *batch = (exall_batch_t *)AllocVec(sizeof(*batch), MEMF_ANY);
-        if (batch) {
-            err = ExAllBatched(h, lk, &ectx, batch);
-            FreeVec(batch);
-        } else {
-            /* Without the batch memory, entry by entry as before. */
-            err = ScanDirectoryFrom(h, lk, ectx.position, exall_optimized_cb,
-                                    &ectx, &ectx.skip_count, false);
-        }
-        if (ectx.have_last)
-            CursorRemember(lk, ectx.position, &ectx.last, false);
-        if (err == BFS_OK) err = ectx.err;
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        if (eac->eac_Entries > 0) {
-            /* Return DOSTRUE if we found any entries; ectx.overflow signals if more remain */
-            res1 = ectx.overflow ? DOSTRUE : DOSFALSE;
-            res2 = ectx.overflow ? 0 : ERROR_NO_MORE_ENTRIES;
-        } else {
-            res2 = ectx.overflow ? ERROR_BUFFER_OVERFLOW : ERROR_NO_MORE_ENTRIES;
-        }
+    case ACTION_EXAMINE_ALL:
+        PacketExamineAll(pkt, h, &result);
         break;
-    }
 
     case ACTION_EXAMINE_ALL_END:
 #ifdef BFS_TRACE
         TraceExAllEnd(h, (const bfs_lock_t *)BADDR(pkt->dp_Arg1));
 #endif
-        res1 = DOSTRUE; res2 = 0;
+        result.value = DOSTRUE; result.secondary = 0;
         break;
 
     /* ── ACTION_LOCK_RECORD / ACTION_FREE_RECORD ──────────── */
     case ACTION_LOCK_RECORD:
     case ACTION_FREE_RECORD:
-        res2 = ERROR_ACTION_NOT_KNOWN;
+        result.secondary = ERROR_ACTION_NOT_KNOWN;
         break;
 
     /* ── BFS Snapshot packets ──────────────────────────────── */
-    case BFS_ACTION_SNAPSHOT_CREATE: {
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        UBYTE *bname = (UBYTE *)BADDR(pkt->dp_Arg1);
-        uint32_t nlen = BstrLength(bname, BFS_SNAPSHOT_NAME_MAX);
-        if (nlen == 0 || nlen >= BFS_SNAPSHOT_NAME_MAX) {
-            res2 = ERROR_INVALID_COMPONENT_NAME; break;
-        }
-        char name[BFS_NAME_BSTR_MAX];
-        memcpy(name, BstrText(bname), nlen);
-        name[nlen] = 0;
-        bfs_err_t err = bfs_snapshot_create(&h->fs, name);
-        if (err == BFS_OK) {
-            res1 = DOSTRUE;
-            res2 = 0;
-            SendNotifications(h);
-        } else {
-            res2 = Pfs4ToDosError(err);
-        }
+    case BFS_ACTION_SNAPSHOT_CREATE:
+        PacketSnapshotCreate(pkt, h, &result);
         break;
-    }
-    case BFS_ACTION_SNAPSHOT_DELETE: {
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        UBYTE *bname = (UBYTE *)BADDR(pkt->dp_Arg1);
-        uint32_t nlen = BstrLength(bname, BFS_SNAPSHOT_NAME_MAX);
-        if (nlen == 0 || nlen >= BFS_SNAPSHOT_NAME_MAX) {
-            res2 = ERROR_INVALID_COMPONENT_NAME; break;
-        }
-        char name[BFS_NAME_BSTR_MAX];
-        memcpy(name, BstrText(bname), nlen);
-        name[nlen] = 0;
-        uint32_t id = 0;
-        bfs_err_t err = bfs_snapshot_find_by_name(&h->fs, name, &id, NULL);
-        if (err == BFS_OK && SnapshotPinExists(h, id)) {
-            res2 = ERROR_OBJECT_IN_USE;
-            break;
-        }
-        if (err == BFS_OK)
-            err = bfs_snapshot_delete(&h->fs, id);
-        if (err == BFS_OK) {
-            res1 = DOSTRUE;
-            res2 = 0;
-            SendNotifications(h);
-        } else {
-            res2 = Pfs4ToDosError(err);
-        }
+    case BFS_ACTION_SNAPSHOT_DELETE:
+        PacketSnapshotDelete(pkt, h, &result);
         break;
-    }
-    case BFS_ACTION_SNAPSHOT_LIST: {
-        /* dp_Arg1 = buffer (APTR), dp_Arg2 = bufsize, dp_Arg3 = last_id (0=start)
-         * Returns: DOSTRUE + name\0 + big-endian id + reserved zero word
-         *          DOSFALSE when no more entries
-         *          dp_Res2 = next last_id */
-        char *outbuf = (char *)pkt->dp_Arg1;
-        LONG bufsize = pkt->dp_Arg2;
-        uint32_t last_id = (uint32_t)pkt->dp_Arg3;
-
-        if (!outbuf || bufsize < 64) {
-            res2 = ERROR_BAD_NUMBER;
-            break;
-        }
-        if (!h->fs.has_snapshots) {
-            res2 = 0;
-            break;
-        }
-
-        snap_next_ctx_t sn = { .last_id = last_id, .found = false };
-        bfs_err_t err = bfs_snapshot_list(&h->fs, snap_next_cb, &sn);
-        if (err != BFS_OK) {
-            res2 = Pfs4ToDosError(err);
-            break;
-        }
-        if (!sn.found) {
-            res2 = 0;
-            break;
-        }
-
-        uint32_t id = sn.found_id;
-        bfs_snapshot_record_t rec = sn.rec;
-        char *p = outbuf;
-        int nlen = 0; while (nlen < 32 && rec.name[nlen]) nlen++;
-        memcpy(p, rec.name, nlen); p += nlen;
-        *p++ = 0; /* null-terminate name */
-        /* Keep the trailing word for existing packet consumers. Snapshot
-         * records do not contain a creation date. */
-        bfs_store_be32(p, id); p += 4;
-        bfs_store_be32(p, 0); p += 4;
-
-        res1 = DOSTRUE;
-        res2 = (LONG)id; /* next last_id */
+    case BFS_ACTION_SNAPSHOT_LIST:
+        PacketSnapshotList(pkt, h, &result);
         break;
-    }
-    case BFS_ACTION_SNAPSHOT_SHOW: { /* list files in a snapshot */
-        /* dp_Arg1 = BSTR snapshot name
-         * dp_Arg2 = output buffer (APTR)
-         * dp_Arg3 = buffer size
-         * dp_Arg4 = last_key (0 = start from beginning)
-         * Returns: dp_Res1 = DOSTRUE if entry returned, DOSFALSE if done
-         *          dp_Res2 = next last_key (for continuation)
-         *          Buffer contains type, name, size, protection and date. */
-        if (!h->fs.has_snapshots) { res2 = ERROR_OBJECT_NOT_FOUND; break; }
-        UBYTE *bname = (UBYTE *)BADDR(pkt->dp_Arg1);
-        char *outbuf = (char *)pkt->dp_Arg2;
-        LONG bufsize = pkt->dp_Arg3;
-        uint32_t last_key = (uint32_t)pkt->dp_Arg4;
-        uint32_t nlen = BstrLength(bname, BFS_SNAPSHOT_NAME_MAX);
-        if (nlen == 0 || nlen >= BFS_SNAPSHOT_NAME_MAX || !outbuf ||
-            bufsize < BFS_SNAPSHOT_ENTRY_SIZE) {
-            res2 = ERROR_BAD_NUMBER; break;
-        }
-
-        /* Find snapshot by name */
-        char sname[BFS_NAME_BSTR_MAX]; memcpy(sname, BstrText(bname), nlen); sname[nlen] = 0;
-
-        bfs_snapshot_record_t rec;
-        if (bfs_snapshot_find_by_name(&h->fs, sname, NULL, &rec) != BFS_OK) {
-            res2 = ERROR_OBJECT_NOT_FOUND; break;
-        }
-
-        /* Walk the snapshot's dir tree */
-        bfs_dir_tree_t snap_dir;
-        bfs_btree_t snap_inodes;
-        bfs_err_t err = bfs_snapshot_open(
-            &rec, h->fs.bio, bfs_freespace_allocator(&h->fs.freespace),
-            &snap_dir, &snap_inodes);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        char namebuf[BFS_NAME_MAX + 1];
-        exam_next_ctx_t ectx;
-        ectx.skip_count = last_key;
-        ectx.seen = 0;
-        ectx.name_out = namebuf;
-        ectx.got_entry = false;
-        err = bfs_dir_scan(&snap_dir, BFS_ROOT_INO, exam_next_cb, &ectx);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        if (ectx.got_entry) {
-            bfs_inode_t inode;
-            err = bfs_inode_read(&snap_inodes, ectx.ino_out, &inode);
-            if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-            uint64_t size = ((uint64_t)bfs_be32(inode.size_hi) << 32) |
-                            bfs_be32(inode.size_lo);
-
-            memset(outbuf, 0, BFS_SNAPSHOT_ENTRY_SIZE);
-            outbuf[0] = (ectx.type_out == BFS_INODE_DIR) ? 'D' : 'F';
-            outbuf[1] = (char)ectx.name_len;
-            memcpy(outbuf + 2, namebuf, ectx.name_len);
-            bfs_store_be32(outbuf + BFS_SNAPSHOT_ENTRY_META_OFFSET,
-                           (uint32_t)(size >> 32));
-            bfs_store_be32(outbuf + BFS_SNAPSHOT_ENTRY_META_OFFSET + 4,
-                           (uint32_t)size);
-            bfs_store_be32(outbuf + BFS_SNAPSHOT_ENTRY_META_OFFSET + 8,
-                           bfs_be32(inode.protection));
-            bfs_store_be32(outbuf + BFS_SNAPSHOT_ENTRY_META_OFFSET + 12,
-                           bfs_be16(inode.modify_days));
-            bfs_store_be32(outbuf + BFS_SNAPSHOT_ENTRY_META_OFFSET + 16,
-                           bfs_be16(inode.modify_mins));
-            bfs_store_be32(outbuf + BFS_SNAPSHOT_ENTRY_META_OFFSET + 20,
-                           bfs_be16(inode.modify_ticks));
-            res1 = DOSTRUE;
-            res2 = (LONG)(ectx.skip_count + 1);
-        } else {
-            res2 = 0;
-        }
+    case BFS_ACTION_SNAPSHOT_SHOW:
+        PacketSnapshotShow(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_ADD_NOTIFY ─────────────────────────────────── */
     case ACTION_ADD_NOTIFY: {
         struct NotifyRequest *nr = (struct NotifyRequest *)pkt->dp_Arg1;
-        if (!nr) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
+        if (!nr) { result.secondary = ERROR_REQUIRED_ARG_MISSING; break; }
         struct bfs_notify *node = (struct bfs_notify *)AllocVec(sizeof(struct bfs_notify), MEMF_CLEAR);
-        if (!node) { res2 = ERROR_NO_FREE_STORE; break; }
+        if (!node) { result.secondary = ERROR_NO_FREE_STORE; break; }
         node->nr = nr;
         node->next = h->notify_list;
         h->notify_list = node;
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
     }
 
     /* ── ACTION_REMOVE_NOTIFY ──────────────────────────────── */
     case ACTION_REMOVE_NOTIFY: {
         struct NotifyRequest *nr = (struct NotifyRequest *)pkt->dp_Arg1;
-        if (!nr) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
+        if (!nr) { result.secondary = ERROR_REQUIRED_ARG_MISSING; break; }
         struct bfs_notify **pp = &h->notify_list;
         bool found = false;
         while (*pp) {
@@ -3738,60 +4226,34 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
             }
             pp = &(*pp)->next;
         }
-        if (!found) { res2 = ERROR_OBJECT_NOT_FOUND; break; }
-        res1 = DOSTRUE;
-        res2 = 0;
+        if (!found) { result.secondary = ERROR_OBJECT_NOT_FOUND; break; }
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
     }
 
     /* ── ACTION_RENAME_DISK ────────────────────────────────── */
-    case ACTION_RENAME_DISK: {
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        UBYTE *bname = (UBYTE *)BADDR(pkt->dp_Arg1);
-        uint32_t nlen = BstrLength(bname, BFS_VOLNAME_MAX);
-        if (nlen == 0 || nlen >= BFS_VOLNAME_MAX) {
-            res2 = ERROR_INVALID_COMPONENT_NAME; break;
-        }
-        UBYTE *new_node_name = AllocateBstr(BstrText(bname), nlen);
-        if (!new_node_name) { res2 = ERROR_NO_FREE_STORE; break; }
-
-        memset(h->fs.txn.sb_new.volname, 0, BFS_VOLNAME_MAX);
-        memcpy(h->fs.txn.sb_new.volname, BstrText(bname), nlen);
-        bfs_err_t err = bfs_fs_sync(&h->fs);
-        bool committed = memcmp(h->fs.txn.sb.volname, BstrText(bname), nlen) == 0 &&
-                         h->fs.txn.sb.volname[nlen] == 0;
-        if (committed && h->volnode) {
-            ReplaceVolumeNodeName(h, new_node_name);
-            new_node_name = NULL;
-        }
-        if (new_node_name) FreeVec(new_node_name);
-        if (err != BFS_OK) {
-            if (!committed) h->fs.txn.sb_new = h->fs.txn.sb;
-            res2 = Pfs4ToDosError(err);
-            break;
-        }
-        res1 = DOSTRUE;
-        res2 = 0;
+    case ACTION_RENAME_DISK:
+        PacketRenameDisk(pkt, h, &result);
         break;
-    }
 
     /* ── DIE ───────────────────────────────────────────────── */
     case ACTION_DIE: {
         if (HandlerIsInUse(h) || (!h->snapshot_startup && HandlerHasSnapshotPins(h))) {
-            res2 = ERROR_OBJECT_IN_USE;
+            result.secondary = ERROR_OBJECT_IN_USE;
             break;
         }
         bfs_err_t err = h->fs.mounted ? bfs_fs_unmount(&h->fs) : BFS_OK;
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
+        if (err != BFS_OK) { result.secondary = Pfs4ToDosError(err); break; }
         h->dirty = false;
         h->should_exit = true;
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = DOSTRUE;
+        result.secondary = 0;
         if (h->snapshot_startup) {
             /* This reply is deferred until the source-side pin has been
              * released. Preserve the completed packet result now. */
-            pkt->dp_Res1 = res1;
-            pkt->dp_Res2 = res2;
+            pkt->dp_Res1 = result.value;
+            pkt->dp_Res2 = result.secondary;
             h->shutdown_packet = pkt;
             return;
         }
@@ -3800,35 +4262,9 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
 
     /* ── ACTION_CURRENT_VOLUME ─────────────────────────────── */
     case ACTION_CURRENT_VOLUME:
-        res1 = h->volnode ? BFS_PACKET_PTR(MKBADDR(h->volnode)) : 0;
-        res2 = 0;
+        result.value = h->volnode ? BFS_PACKET_PTR(MKBADDR(h->volnode)) : 0;
+        result.secondary = 0;
         break;
-
-    /* ── ACTION_INFO ───────────────────────────────────────── */
-    case ACTION_INFO: {
-        struct InfoData *id = (struct InfoData *)BADDR(pkt->dp_Arg2);
-        if (id) {
-            bfs_bio_t *bio = (bfs_bio_t *)(h + 1);
-            memset(id, 0, sizeof(*id));
-            id->id_NumSoftErrors = 0;
-            id->id_UnitNumber = 0;
-            id->id_DiskState = h->fs.mounted ?
-                (h->write_protected ? ID_WRITE_PROTECTED : ID_VALIDATED) :
-                ID_VALIDATING;
-            id->id_NumBlocks = bio->block_count;
-            id->id_NumBlocksUsed = h->fs.mounted ?
-                (bio->block_count - bfs_freespace_free_blocks(&h->fs.freespace)) : 0;
-            id->id_BytesPerBlock = bio->block_size;
-            id->id_DiskType = h->fs.mounted ? BFS_SB_MAGIC : ID_UNREADABLE_DISK;
-            id->id_VolumeNode = MKBADDR(h->volnode);
-            id->id_InUse = DOSTRUE;
-            res1 = DOSTRUE;
-            res2 = 0;
-        } else {
-            res2 = ERROR_REQUIRED_ARG_MISSING;
-        }
-        break;
-    }
 
     /* ── ACTION_FLUSH ──────────────────────────────────────── */
     case ACTION_FLUSH:
@@ -3839,35 +4275,19 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
             h->commit_failed = false;
             SendPendingNotifications(h);
         }
-        res1 = (err == BFS_OK) ? DOSTRUE : DOSFALSE;
-        res2 = Pfs4ToDosError(err);
+        result.value = (err == BFS_OK) ? DOSTRUE : DOSFALSE;
+        result.secondary = Pfs4ToDosError(err);
         break;
     }
 
     /* ── BFS_ACTION_COMMIT_MODE ────────────────────────────── */
-    case BFS_ACTION_COMMIT_MODE: {
-        LONG mode = pkt->dp_Arg1;
-        if (mode != BFS_COMMIT_MODE_QUERY && mode != BFS_COMMIT_MODE_DELAYED &&
-            mode != BFS_COMMIT_MODE_SYNC) {
-            res2 = ERROR_BAD_NUMBER;
-            break;
-        }
-        if (mode == BFS_COMMIT_MODE_SYNC) {
-            bfs_err_t err = CommitDirty(h);
-            if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-            SendPendingNotifications(h);
-            h->sync_commits = true;
-        } else if (mode == BFS_COMMIT_MODE_DELAYED) {
-            h->sync_commits = false;
-        }
-        res1 = h->sync_commits ? BFS_COMMIT_MODE_SYNC : BFS_COMMIT_MODE_DELAYED;
-        res2 = 0;
+    case BFS_ACTION_COMMIT_MODE:
+        PacketCommitMode(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_CHANGE_MODE ────────────────────────────────── */
     case ACTION_CHANGE_MODE:
-        res2 = ERROR_ACTION_NOT_KNOWN;
+        result.secondary = ERROR_ACTION_NOT_KNOWN;
         break;
 
     /* ── ACTION_WRITE_PROTECT ──────────────────────────────── */
@@ -3875,235 +4295,48 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         /* Changes accepted before protection must not reach the medium
          * later, so they are committed first. */
         bfs_err_t err = pkt->dp_Arg1 ? CommitDirty(h) : BFS_OK;
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
+        if (err != BFS_OK) { result.secondary = Pfs4ToDosError(err); break; }
         h->write_protected = (pkt->dp_Arg1 != 0);
-        res1 = DOSTRUE;
-        res2 = 0;
+        result.value = DOSTRUE;
+        result.secondary = 0;
         break;
     }
 
     /* ── ACTION_FORMAT ─────────────────────────────────────── */
-    case ACTION_FORMAT: {
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        /* Formatting replaces older BFS formats, never a newer one. */
-        if (h->mount_error == BFS_ERR_UNSUPPORTED && !h->format_replaceable) {
-            ReportFormatError(h, pkt->dp_Port);
-            res2 = Pfs4ToDosError(h->mount_error); break;
-        }
-        if (HandlerIsInUse(h)) { res2 = ERROR_OBJECT_IN_USE; break; }
-        UBYTE *bname = (UBYTE *)BADDR(pkt->dp_Arg1);
-        uint32_t nlen = BstrLength(bname, BFS_VOLNAME_MAX);
-        if (nlen == 0 || nlen >= BFS_VOLNAME_MAX) {
-            res2 = ERROR_INVALID_COMPONENT_NAME; break;
-        }
-        char volname[BFS_VOLNAME_MAX];
-        memcpy(volname, BstrText(bname), nlen);
-        volname[nlen] = 0;
-
-        /* Check the proposed geometry before unmounting or changing the cache. */
-        amiga_bio_t *ab = (amiga_bio_t *)(h + 1);
-        amiga_bio_t proposed = *ab;
-        bfs_err_t err = bfs_amiga_bio_set_blocksize(&proposed, 4096);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        if (h->fs.mounted) err = bfs_fs_unmount(&h->fs);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        h->dirty = false;
-        h->notify_pending = false;
-        RemoveVolumeNode(h);
-        /* Set block size to 4096 (BFS default) and reinit cache */
-        ab->base.block_size = proposed.base.block_size;
-        ab->base.block_count = proposed.base.block_count;
-        bfs_cache_destroy(&h->cache);
-        err = InitNodeCache(h, ab);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        err = bfs_fs_format(&h->cache.bio, volname, 0);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        memset(&h->fs, 0, sizeof(h->fs));
-        bfs_cache_invalidate(&h->cache);
-        err = bfs_fs_mount(&h->fs, &h->cache.bio);
-        SetMountError(h, err, &h->fs.txn.sb);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        ApplyNameLimit(h);
-        h->volnode = RegisterVolumeNode(h, volname);
-        if (!h->volnode) {
-            res2 = IoErr() ? IoErr() : ERROR_NO_FREE_STORE;
-            bfs_fs_abandon(&h->fs);
-            bfs_cache_destroy(&h->cache);
-            break;
-        }
-        h->media_changed = false;
-        res1 = DOSTRUE;
-        res2 = 0;
+    case ACTION_FORMAT:
+        PacketFormat(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_FH_FROM_LOCK ───────────────────────────────── */
-    case ACTION_FH_FROM_LOCK: {
-        struct FileHandle *fh = (struct FileHandle *)BADDR(pkt->dp_Arg1);
-        bfs_lock_t *lk = (bfs_lock_t *)BADDR(pkt->dp_Arg2);
-        if (!fh || !lk) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
-        if (!LockIsOwned(h, lk)) { res2 = ERROR_INVALID_LOCK; break; }
-        if (lk->type != BFS_INODE_FILE && lk->type != BFS_INODE_HARDLINK) {
-            res2 = ERROR_OBJECT_WRONG_TYPE; break;
-        }
-
-        bfs_open_file_t *open_file = AllocateOpenFile();
-        if (!open_file) { res2 = ERROR_NO_FREE_STORE; break; }
-        bfs_err_t err = bfs_file_open(&open_file->file, &h->fs, lk->ino);
-        if (err != BFS_OK) {
-            FreeVec(open_file);
-            res2 = Pfs4ToDosError(err);
-            break;
-        }
-        LONG access = lk->fl.fl_Access;
-        uint32_t parent_ino = lk->parent_ino;
-        uint32_t type = lk->type;
-        if (!FreeLock(h, lk)) {
-            FreeVec(open_file);
-            res2 = ERROR_INVALID_LOCK;
-            break;
-        }
-        TrackOpenFile(h, open_file, access, parent_ino, type);
-        fh->fh_Arg1 = BFS_PACKET_PTR(&open_file->file);
-        res1 = DOSTRUE;
-        res2 = 0;
+    case ACTION_FH_FROM_LOCK:
+        PacketFhFromLock(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_PARENT_FH ──────────────────────────────────── */
-    case ACTION_PARENT_FH: {
-        bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
-        bfs_open_file_t *open_file = FindOpenFile(h, f);
-        if (!open_file) { res2 = ERROR_INVALID_LOCK; break; }
-        uint32_t ino = f->inode_nr;
-        if (ino == BFS_ROOT_INO) { res1 = 0; res2 = 0; break; }
-
-        uint32_t par_ino = open_file->parent_ino;
-        uint32_t grandparent = BFS_ROOT_INO;
-        if (par_ino != BFS_ROOT_INO) {
-            bfs_err_t err = bfs_dir_parent_get(&h->fs.dir_tree, par_ino,
-                                           &grandparent);
-            if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        }
-
-        bfs_lock_t *lk = MakeLock(h, par_ino, BFS_INODE_DIR, SHARED_LOCK,
-                                  grandparent);
-        if (!lk) { res2 = IoErr() ? IoErr() : ERROR_NO_FREE_STORE; break; }
-        res1 = BFS_PACKET_PTR(MKBADDR(lk));
-        res2 = 0;
+    case ACTION_PARENT_FH:
+        PacketParentFh(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_COPY_DIR_FH ────────────────────────────────── */
-    case ACTION_COPY_DIR_FH: {
-        bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
-        bfs_open_file_t *open_file = FindOpenFile(h, f);
-        if (!open_file) { res2 = ERROR_INVALID_LOCK; break; }
-        bfs_lock_t *lk = MakeLock(h, f->inode_nr, open_file->type,
-                                  SHARED_LOCK, open_file->parent_ino);
-        if (!lk) { res2 = IoErr() ? IoErr() : ERROR_NO_FREE_STORE; break; }
-        res1 = BFS_PACKET_PTR(MKBADDR(lk));
-        res2 = 0;
+    case ACTION_COPY_DIR_FH:
+        PacketCopyDirFh(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_EXAMINE_FH ─────────────────────────────────── */
     case BFS_ACTION_EXAMINE_FH64:
-    case ACTION_EXAMINE_FH: {
-        bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
-        struct FileInfoBlock *fib = (struct FileInfoBlock *)BADDR(pkt->dp_Arg2);
-        if (!FindOpenFile(h, f) || !pkt->dp_Arg2) {
-            res2 = ERROR_REQUIRED_ARG_MISSING; break;
-        }
-
-        bfs_inode_t inode;
-        bfs_err_t err = bfs_inode_read(&h->fs.inode_tree, f->inode_nr, &inode);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        uint64_t size = ((uint64_t)bfs_be32(inode.size_hi) << 32) | bfs_be32(inode.size_lo);
-        uint32_t type = bfs_be32(inode.type);
-        /* Objects in use cannot be renamed, so the parent recorded at open
-         * still holds the name. */
-        char name[BFS_NAME_MAX + 1];
-        uint8_t name_len = 0;
-        err = NameForObject(h, f->inode_nr, ((bfs_open_file_t *)f)->parent_ino,
-                            name, &name_len);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        FillFib(fib, name, name_len, f->inode_nr, type, size, bfs_be32(inode.protection), &inode);
-        if (pkt->dp_Type == BFS_ACTION_EXAMINE_FH64) FillFib64(fib, size);
-        err = FillFibComment(h, fib, f->inode_nr, &inode);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        fib->fib_DiskKey = 0;
-        res1 = DOSTRUE;
-        res2 = 0;
+    case ACTION_EXAMINE_FH:
+        PacketExamineFh(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_SET_DATE ───────────────────────────────────── */
-    case ACTION_SET_DATE: {
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        char namebuf[BFS_NAME_MAX + 1];
-        uint8_t len;
-        uint32_t parent_ino;
-        bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg2,
-                                    (BPTR)pkt->dp_Arg3, namebuf, &len,
-                                    &parent_ino, h);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        uint32_t ino, type;
-        err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
-                             &ino, &type);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        bfs_inode_t inode;
-        err = bfs_inode_read(&h->fs.inode_tree, ino, &inode);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        LONG *ds = (LONG *)pkt->dp_Arg4; /* DateStamp: days, minute, tick */
-        if (!ds) { res2 = ERROR_REQUIRED_ARG_MISSING; break; }
-        inode.modify_days = bfs_be16((uint16_t)ds[0]);
-        inode.modify_mins = bfs_be16((uint16_t)ds[1]);
-        inode.modify_ticks = bfs_be16((uint16_t)ds[2]);
-
-        err = bfs_inode_write(&h->fs.inode_tree, ino, &inode);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        res1 = DOSTRUE;
-        res2 = 0;
-        h->dirty = true;
-        h->notify_pending = true;
+    case ACTION_SET_DATE:
+        PacketSetDate(pkt, h, &result);
         break;
-    }
 
     /* ── ACTION_SET_OWNER ──────────────────────────────────── */
-    case ACTION_SET_OWNER: {
-        if (h->write_protected) { res2 = ERROR_DISK_WRITE_PROTECTED; break; }
-        char namebuf[BFS_NAME_MAX + 1];
-        uint8_t len;
-        uint32_t parent_ino;
-        bfs_err_t err = ResolvePath((BPTR)pkt->dp_Arg2,
-                                    (BPTR)pkt->dp_Arg3, namebuf, &len,
-                                    &parent_ino, h);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        uint32_t ino, type;
-        err = bfs_dir_lookup(&h->fs.dir_tree, parent_ino, namebuf, len,
-                             &ino, &type);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        bfs_inode_t inode;
-        err = bfs_inode_read(&h->fs.inode_tree, ino, &inode);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-
-        uint32_t owner_info = (uint32_t)pkt->dp_Arg4;
-        inode.uid = bfs_be16((uint16_t)(owner_info >> 16));
-        inode.gid = bfs_be16((uint16_t)(owner_info & 0xFFFF));
-
-        err = bfs_inode_write(&h->fs.inode_tree, ino, &inode);
-        if (err != BFS_OK) { res2 = Pfs4ToDosError(err); break; }
-        res1 = DOSTRUE;
-        res2 = 0;
-        h->dirty = true;
-        h->notify_pending = true;
+    case ACTION_SET_OWNER:
+        PacketSetOwner(pkt, h, &result);
         break;
-    }
 
 #ifdef BFS_AROS
     /* On 64-bit AROS, DosPacket already has pointer-sized arguments and
@@ -4111,105 +4344,31 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
     case BFS_ACTION_GET_FILE_POSITION64:
     case BFS_ACTION_GET_FILE_SIZE64:
     case BFS_ACTION_CHANGE_FILE_POSITION64:
-    case BFS_ACTION_CHANGE_FILE_SIZE64: {
-        bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
-        res1 = pkt->dp_Type == BFS_ACTION_GET_FILE_POSITION64 ||
-               pkt->dp_Type == BFS_ACTION_GET_FILE_SIZE64 ? -1 : DOSFALSE;
-        if (!FindOpenFile(h, f)) { res2 = ERROR_INVALID_LOCK; break; }
-        if (pkt->dp_Type == BFS_ACTION_GET_FILE_POSITION64) {
-            res1 = (bfs_packet_word_t)f->offset;
-            res2 = 0;
-        } else if (pkt->dp_Type == BFS_ACTION_GET_FILE_SIZE64) {
-            res1 = (bfs_packet_word_t)f->size;
-            res2 = 0;
-        } else if (pkt->dp_Type == BFS_ACTION_CHANGE_FILE_SIZE64) {
-            uint64_t size;
-            res2 = ResizeFile(h, f, pkt->dp_Arg2, pkt->dp_Arg3, INT64_MAX, &size);
-            if (!res2) res1 = DOSTRUE;
-        } else {
-            int mode = FileSeekMode(pkt->dp_Arg3);
-            if (mode < 0) { res2 = ERROR_BAD_NUMBER; break; }
-            int64_t position = bfs_file_seek(f, pkt->dp_Arg2, mode);
-            res2 = position < 0 ? Pfs4ToDosError((bfs_err_t)position) : 0;
-            if (!res2) res1 = DOSTRUE;
-        }
+    case BFS_ACTION_CHANGE_FILE_SIZE64:
+        PacketAros64(pkt, h, &result);
         break;
-    }
 
 #endif
 
     /* MorphOS and vanilla AROS pass input and output quadwords by pointer. */
     case BFS_ACTION_SEEK64:
-    case BFS_ACTION_SET_FILE_SIZE64: {
-        bfs_file_t *f = (bfs_file_t *)pkt->dp_Arg1;
-        if (!FindOpenFile(h, f)) { res2 = ERROR_INVALID_LOCK; break; }
-        if (!pkt->dp_Arg2 || !pkt->dp_Arg4 ||
-            (pkt->dp_Arg2 & 1) || (pkt->dp_Arg4 & 1)) {
-            res2 = ERROR_BAD_NUMBER; break;
-        }
-        int64_t offset;
-        uint64_t value = f->offset;
-        /* MorphOS ABI supplies two aligned quadwords; destination is int64_t. */
-        memcpy(&offset, (const void *)pkt->dp_Arg2, sizeof(offset)); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
-        if (pkt->dp_Type == BFS_ACTION_SET_FILE_SIZE64) {
-            res2 = ResizeFile(h, f, offset, pkt->dp_Arg3, INT64_MAX, &value);
-        } else {
-            int mode = FileSeekMode(pkt->dp_Arg3);
-            if (mode < 0) { res2 = ERROR_BAD_NUMBER; break; }
-            int64_t position = bfs_file_seek(f, offset, mode);
-            res2 = position < 0 ? Pfs4ToDosError((bfs_err_t)position) : 0;
-        }
-        if (!res2) {
-            /* The caller-owned output is exactly one ABI quadword. */
-            memcpy((void *)pkt->dp_Arg4, &value, sizeof(value)); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
-            res1 = DOSTRUE;
-        }
+    case BFS_ACTION_SET_FILE_SIZE64:
+        PacketPointer64(pkt, h, &result);
         break;
-    }
 
     default:
-        res2 = ERROR_ACTION_NOT_KNOWN;
+        result.secondary = ERROR_ACTION_NOT_KNOWN;
         break;
     }
 
-    /* Standalone metadata operations are complete here. In sync mode they
-     * are committed; file mutations wait for ACTION_END so rapid writes to
-     * one open handle share one transaction. */
-    if (h->dirty && res2 == 0 &&
-                    (pkt->dp_Type == ACTION_DELETE_OBJECT ||
-                     pkt->dp_Type == ACTION_CREATE_DIR ||
-                     pkt->dp_Type == ACTION_RENAME_OBJECT ||
-                     pkt->dp_Type == ACTION_MAKE_LINK ||
-                     pkt->dp_Type == ACTION_SET_COMMENT ||
-                     pkt->dp_Type == ACTION_SET_PROTECT ||
-                     pkt->dp_Type == ACTION_SET_DATE ||
-                     pkt->dp_Type == ACTION_SET_OWNER ||
-                     pkt->dp_Type == ACTION_RENAME_DISK ||
-                     pkt->dp_Type == ACTION_FORMAT)) {
-        bfs_err_t sync_err = h->sync_commits ? CommitDirty(h) : BFS_OK;
-        if (sync_err == BFS_OK) {
-            SendPendingNotifications(h);
-        } else {
-            res1 = DOSFALSE;
-            res2 = Pfs4ToDosError(sync_err);
-        }
-    }
-    if (h->reset_pending && h->dirty && res2 == 0) {
-        bfs_err_t reset_err = CommitDirty(h);
-        if (reset_err != BFS_OK) {
-            res1 = (pkt->dp_Type == ACTION_READ || pkt->dp_Type == ACTION_WRITE ||
-                    pkt->dp_Type == ACTION_SEEK || pkt->dp_Type == ACTION_SET_FILE_SIZE ||
-                    pkt->dp_Type == ACTION_READ_LINK) ? -1 : DOSFALSE;
-            res2 = Pfs4ToDosError(reset_err);
-        }
-    }
+    CompletePacketChanges(h, pkt->dp_Type, &result);
 
 reply:
 #ifdef BFS_TRACE
-    TraceCallEnd(h, (LONG)res1, (LONG)res2);
+    TraceCallEnd(h, (LONG)result.value, (LONG)result.secondary);
 #endif
-    pkt->dp_Res1 = res1;
-    pkt->dp_Res2 = res2;
+    pkt->dp_Res1 = result.value;
+    pkt->dp_Res2 = result.secondary;
     ReplyPacket(pkt, h);
 }
 
@@ -4288,13 +4447,180 @@ void EntryPointNoStack(void)
     PutMsg(reply, message);
 }
 
+static void RunHandler(struct bfs_handler *h)
+{
+    struct DosPacket *pkt;
+    BOOL running = TRUE;
+    /* ── Main packet loop ──────────────────────────────────── */
+    while (running) {
+        ULONG reset_mask = h->reset_handler_added ? 1UL << h->reset_sig : 0;
+        ULONG sigs = Wait((1UL << h->msgport->mp_SigBit) |
+                          ((h->diskchange_sig >= 0) ? (1UL << h->diskchange_sig) : 0) |
+                          CommitTimerMask(h) | reset_mask);
+
+        if (sigs & CommitTimerMask(h)) CommitTimerExpired(h);
+        if (sigs & reset_mask) CommitBeforeReset(h);
+
+        if (h->diskchange_sig >= 0 && (sigs & (1UL << h->diskchange_sig))) {
+            /* The old medium is gone: discard cached state without writing it
+             * to whatever medium is now present. Existing clients may release
+             * handles; remount waits until those references are gone. */
+            if (h->fs.mounted) bfs_fs_abandon(&h->fs);
+            h->show_key = 0;
+            bfs_cache_invalidate(&h->cache);
+            h->dirty = false;
+            h->notify_pending = false;
+            h->media_changed = true;
+            if (!HandlerIsInUse(h)) TryRemountMedia(h);
+        }
+
+        while ((pkt = GetPacket(h->msgport)) != NULL) {
+            HandlePacket(pkt, h);
+            h->commit_activity = true;
+            if (h->should_exit) {
+                running = FALSE;
+                break;
+            }
+            if (h->media_changed && !HandlerIsInUse(h)) TryRemountMedia(h);
+        }
+        if (running) ArmCommitTimer(h);
+    }
+}
+
+static void CloseHandler(struct bfs_handler *h)
+{
+    /* Cleanup */
+    RemoveCommitResetHandler(h);
+    CloseCommitTimer(h);
+    h->devnode->dn_Task = NULL;
+    if (h->diskchange_req) {
+        h->diskchange_req->iotd_Req.io_Command = TD_REMCHANGEINT;
+        h->diskchange_req->iotd_Req.io_Data = h->diskchange_int;
+        h->diskchange_req->iotd_Req.io_Length = sizeof(struct Interrupt);
+        DoIO((struct IORequest *)h->diskchange_req);
+        DeleteIORequest((struct IORequest *)h->diskchange_req);
+    }
+    if (h->diskchange_int) FreeVec(h->diskchange_int);
+    if (h->diskchange_sig >= 0) FreeSignal(h->diskchange_sig);
+    while (h->notify_list) {
+        struct bfs_notify *next = h->notify_list->next;
+        FreeVec(h->notify_list);
+        h->notify_list = next;
+    }
+    if (h->snapshot_startup) {
+        /* Source-side pin cleanup owns this pre-registered entry. */
+        h->volnode = NULL;
+    } else {
+        RemoveVolumeNode(h);
+    }
+#ifdef BFS_TRACE
+    if (h->trace) FreeVec(h->trace);
+#endif
+    bfs_cache_destroy(&h->cache);
+    bfs_amiga_bio_release((amiga_bio_t *)(h + 1));
+#ifdef BFS_PERF_PROBE
+    bfs_perf_probe_close();
+#endif
+    CloseDevice((struct IORequest *)h->request);
+    DeleteIORequest((struct IORequest *)h->request);
+    DeleteMsgPort(h->devport);
+    if (h->snapshot_startup) ReleaseSnapshotPin(h);
+    if (h->shutdown_packet) ReplyPacket(h->shutdown_packet, h);
+    CloseLibrary((struct Library *)DOSBase);
+    FreeMem(h, sizeof(struct bfs_handler) + sizeof(amiga_bio_t));
+}
+
+static LONG OpenHandlerDevice(struct bfs_handler *h, BOOL *device_open,
+                              BOOL *removable_device)
+{
+    struct FileSysStartupMsg *fssm = h->startup;
+    /* Open device */
+    h->devport = CreateMsgPort();
+    if (!h->devport) return ERROR_NO_FREE_STORE;
+#ifdef BFS_PERF_PROBE
+    bfs_perf_probe_init(h->devport);
+#endif
+    h->request = (struct IOExtTD *)CreateIORequest(h->devport, sizeof(struct IOExtTD));
+    if (!h->request) return ERROR_NO_FREE_STORE;
+    {
+        UBYTE devname[108];
+        UBYTE *bname = (UBYTE *)BADDR(fssm->fssm_Device);
+        uint32_t device_length = BstrLength(bname, sizeof(devname));
+        if (device_length == 0 || device_length >= sizeof(devname)) return ERROR_BAD_NUMBER;
+        memcpy(devname, BstrText(bname), device_length);
+        devname[device_length] = 0;
+        *removable_device = strcmp((char *)devname, "trackdisk.device") == 0;
+        if (OpenDevice(DOS_CSTR(devname), fssm->fssm_Unit,
+                       (struct IORequest *)h->request, fssm->fssm_Flags))
+            return ERROR_DEVICE_NOT_MOUNTED;
+        *device_open = TRUE;
+    }
+    /* Initialize block I/O */
+    bfs_err_t init_err = bfs_amiga_bio_init((struct amiga_bio *)(h + 1),
+        h->request, h->devport, h->dosenvec, *removable_device != FALSE);
+    if (init_err != BFS_OK) return Pfs4ToDosError(init_err);
+    if (h->snapshot_startup)
+        bfs_amiga_bio_set_readonly((amiga_bio_t *)(h + 1), true);
+    return 0;
+}
+
+static bfs_err_t MountHandlerVolume(struct bfs_handler *h)
+{
+    bfs_snapshot_startup_t *snapshot_startup = h->snapshot_startup;
+    /* Mount filesystem: read superblock to get block_size, switch, then mount */
+    bfs_superblock_t sb;
+    bfs_err_t mount_err = bfs_amiga_bio_probe_superblock((amiga_bio_t *)(h + 1), &sb);
+    if (mount_err == BFS_OK) {
+        mount_err = InitNodeCache(h, (amiga_bio_t *)(h + 1));
+        if (mount_err == BFS_OK) {
+            mount_err = snapshot_startup ? bfs_fs_mount_readonly(&h->fs, &h->cache.bio)
+                                         : bfs_fs_mount(&h->fs, &h->cache.bio);
+            if (mount_err == BFS_ERR_UNSUPPORTED) sb = h->fs.txn.sb;
+            if (mount_err == BFS_OK) ApplyNameLimit(h);
+            if (mount_err == BFS_OK && snapshot_startup) {
+                mount_err = OpenSnapshotNamespace(h, &snapshot_startup->record);
+                if (mount_err != BFS_OK) (void)bfs_fs_unmount(&h->fs);
+            }
+        }
+    }
+    /* Stay available for unformatted media, but retain incompatible-format
+     * errors so ordinary packets and ACTION_FORMAT cannot overwrite it. */
+    SetMountError(h, mount_err, &sb);
+    if (mount_err != BFS_OK) h->fs.bio = (bfs_bio_t *)(h + 1);
+    return mount_err;
+}
+
+static void InstallDiskChange(struct bfs_handler *h, BOOL removable_device)
+{
+    /* Set up disk change notification */
+    h->diskchange_sig = -1;
+    if (removable_device)
+        h->diskchange_sig = AllocSignal(-1);
+    if (h->diskchange_sig >= 0) {
+        h->diskchange_int = (struct Interrupt *)AllocVec(sizeof(struct Interrupt), MEMF_CLEAR);
+        if (h->diskchange_int) {
+            h->diskchange_int->is_Node.ln_Type = NT_INTERRUPT;
+            h->diskchange_int->is_Node.ln_Name = (char *)"BFS-DiskChange";
+            h->diskchange_int->is_Data = h;
+            h->diskchange_int->is_Code = BFS_INTERRUPT_CODE(DiskChangeHandler);
+            h->diskchange_req = (struct IOExtTD *)CreateIORequest(h->devport, sizeof(struct IOExtTD));
+            if (h->diskchange_req) {
+                *h->diskchange_req = *h->request;
+                h->diskchange_req->iotd_Req.io_Command = TD_ADDCHANGEINT;
+                h->diskchange_req->iotd_Req.io_Data = h->diskchange_int;
+                h->diskchange_req->iotd_Req.io_Length = sizeof(struct Interrupt);
+                SendIO((struct IORequest *)h->diskchange_req);
+            }
+        }
+    }
+}
+
 void EntryPoint(void)
 {
     struct Process *myproc;
     struct bfs_handler *h = NULL;
     struct DosPacket *pkt;
     struct Message *msg;
-    BOOL running = TRUE;
     BOOL device_open = FALSE;
     BOOL removable_device = FALSE;
     bfs_snapshot_startup_t *snapshot_startup = NULL;
@@ -4352,78 +4678,17 @@ void EntryPoint(void)
     h->dosenvec = (struct DosEnvec *)BADDR(fssm->fssm_Environ);
     h->long_names = ControlAllowsLongNames(h->dosenvec);
 
-    /* Open device */
-    h->devport = CreateMsgPort();
-    if (!h->devport) {
+    LONG open_error = OpenHandlerDevice(h, &device_open, &removable_device);
+    if (open_error) {
         pkt->dp_Res1 = DOSFALSE;
-        pkt->dp_Res2 = ERROR_NO_FREE_STORE;
+        pkt->dp_Res2 = open_error;
         goto fail_startup;
     }
-#ifdef BFS_PERF_PROBE
-    bfs_perf_probe_init(h->devport);
-#endif
-    h->request = (struct IOExtTD *)CreateIORequest(h->devport, sizeof(struct IOExtTD));
-    if (!h->request) {
+    bfs_err_t mount_err = MountHandlerVolume(h);
+    if (mount_err != BFS_OK && snapshot_startup) {
         pkt->dp_Res1 = DOSFALSE;
-        pkt->dp_Res2 = ERROR_NO_FREE_STORE;
+        pkt->dp_Res2 = Pfs4ToDosError(mount_err);
         goto fail_startup;
-    }
-    {
-        UBYTE devname[108];
-        UBYTE *bname = (UBYTE *)BADDR(fssm->fssm_Device);
-        uint32_t device_length = BstrLength(bname, sizeof(devname));
-        if (device_length == 0 || device_length >= sizeof(devname)) {
-            pkt->dp_Res1 = DOSFALSE;
-            pkt->dp_Res2 = ERROR_BAD_NUMBER;
-            goto fail_startup;
-        }
-        memcpy(devname, BstrText(bname), device_length);
-        devname[device_length] = 0;
-        removable_device = strcmp((char *)devname, "trackdisk.device") == 0;
-        if (OpenDevice(DOS_CSTR(devname), fssm->fssm_Unit, (struct IORequest *)h->request, fssm->fssm_Flags)) {
-            pkt->dp_Res1 = DOSFALSE;
-            pkt->dp_Res2 = ERROR_DEVICE_NOT_MOUNTED;
-            goto fail_startup;
-        }
-        device_open = TRUE;
-    }
-    /* Initialize block I/O */
-    bfs_err_t init_err = bfs_amiga_bio_init((struct amiga_bio *)(h + 1),
-        h->request, h->devport, h->dosenvec, removable_device != FALSE);
-    if (init_err != BFS_OK) {
-        pkt->dp_Res1 = DOSFALSE;
-        pkt->dp_Res2 = Pfs4ToDosError(init_err);
-        goto fail_startup;
-    }
-    if (snapshot_startup)
-        bfs_amiga_bio_set_readonly((amiga_bio_t *)(h + 1), true);
-
-    /* Mount filesystem: read superblock to get block_size, switch, then mount */
-    bfs_superblock_t sb;
-    bfs_err_t mount_err = bfs_amiga_bio_probe_superblock((amiga_bio_t *)(h + 1), &sb);
-    if (mount_err == BFS_OK) {
-        mount_err = InitNodeCache(h, (amiga_bio_t *)(h + 1));
-        if (mount_err == BFS_OK) {
-            mount_err = snapshot_startup ? bfs_fs_mount_readonly(&h->fs, &h->cache.bio)
-                                         : bfs_fs_mount(&h->fs, &h->cache.bio);
-            if (mount_err == BFS_ERR_UNSUPPORTED) sb = h->fs.txn.sb;
-            if (mount_err == BFS_OK) ApplyNameLimit(h);
-            if (mount_err == BFS_OK && snapshot_startup) {
-                mount_err = OpenSnapshotNamespace(h, &snapshot_startup->record);
-                if (mount_err != BFS_OK) (void)bfs_fs_unmount(&h->fs);
-            }
-        }
-    }
-    /* Stay available for unformatted media, but retain incompatible-format
-     * errors so ordinary packets and ACTION_FORMAT cannot overwrite it. */
-    SetMountError(h, mount_err, &sb);
-    if (mount_err != BFS_OK) {
-        h->fs.bio = (bfs_bio_t *)(h + 1);
-        if (snapshot_startup) {
-            pkt->dp_Res1 = DOSFALSE;
-            pkt->dp_Res2 = Pfs4ToDosError(mount_err);
-            goto fail_startup;
-        }
     }
 
     /* Set up message port for DOS packets */
@@ -4456,28 +4721,7 @@ void EntryPoint(void)
         }
     }
 
-    /* Set up disk change notification */
-    h->diskchange_sig = -1;
-    if (removable_device)
-        h->diskchange_sig = AllocSignal(-1);
-    if (h->diskchange_sig >= 0) {
-        h->diskchange_int = (struct Interrupt *)AllocVec(sizeof(struct Interrupt), MEMF_CLEAR);
-        if (h->diskchange_int) {
-            h->diskchange_int->is_Node.ln_Type = NT_INTERRUPT;
-            h->diskchange_int->is_Node.ln_Name = (char *)"BFS-DiskChange";
-            h->diskchange_int->is_Data = h;
-            h->diskchange_int->is_Code = BFS_INTERRUPT_CODE(DiskChangeHandler);
-            h->diskchange_req = (struct IOExtTD *)CreateIORequest(h->devport, sizeof(struct IOExtTD));
-            if (h->diskchange_req) {
-                *h->diskchange_req = *h->request;
-                h->diskchange_req->iotd_Req.io_Command = TD_ADDCHANGEINT;
-                h->diskchange_req->iotd_Req.io_Data = h->diskchange_int;
-                h->diskchange_req->iotd_Req.io_Length = sizeof(struct Interrupt);
-                SendIO((struct IORequest *)h->diskchange_req);
-            }
-        }
-    }
-
+    InstallDiskChange(h, removable_device);
     /* Live volumes commit delayed changes from a timer and before a reset.
      * Snapshot workers are read-only. */
     if (!snapshot_startup) {
@@ -4489,88 +4733,10 @@ void EntryPoint(void)
     /* Reply to startup packet — success */
     pkt->dp_Res1 = DOSTRUE;
     pkt->dp_Res2 = 0;
-    {
-        struct MsgPort *replyport = pkt->dp_Port;
-        pkt->dp_Link->mn_Node.ln_Name = (char *)pkt;
-        pkt->dp_Link->mn_Node.ln_Succ = NULL;
-        pkt->dp_Link->mn_Node.ln_Pred = NULL;
-        pkt->dp_Port = h->msgport;
-        PutMsg(replyport, pkt->dp_Link);
-    }
+    ReplyPacket(pkt, h);
 
-    /* ── Main packet loop ──────────────────────────────────── */
-    while (running) {
-        ULONG reset_mask = h->reset_handler_added ? 1UL << h->reset_sig : 0;
-        ULONG sigs = Wait((1UL << h->msgport->mp_SigBit) |
-                          ((h->diskchange_sig >= 0) ? (1UL << h->diskchange_sig) : 0) |
-                          CommitTimerMask(h) | reset_mask);
-
-        if (sigs & CommitTimerMask(h)) CommitTimerExpired(h);
-        if (sigs & reset_mask) CommitBeforeReset(h);
-
-        if (h->diskchange_sig >= 0 && (sigs & (1UL << h->diskchange_sig))) {
-            /* The old medium is gone: discard cached state without writing it
-             * to whatever medium is now present. Existing clients may release
-             * handles; remount waits until those references are gone. */
-            if (h->fs.mounted) bfs_fs_abandon(&h->fs);
-            bfs_cache_invalidate(&h->cache);
-            h->dirty = false;
-            h->notify_pending = false;
-            h->media_changed = true;
-            if (!HandlerIsInUse(h)) TryRemountMedia(h);
-        }
-
-        while ((pkt = GetPacket(h->msgport)) != NULL) {
-            HandlePacket(pkt, h);
-            h->commit_activity = true;
-            if (h->should_exit) {
-                running = FALSE;
-                break;
-            }
-            if (h->media_changed && !HandlerIsInUse(h)) TryRemountMedia(h);
-        }
-        if (running) ArmCommitTimer(h);
-    }
-
-    /* Cleanup */
-    RemoveCommitResetHandler(h);
-    CloseCommitTimer(h);
-    h->devnode->dn_Task = NULL;
-    if (h->diskchange_req) {
-        h->diskchange_req->iotd_Req.io_Command = TD_REMCHANGEINT;
-        h->diskchange_req->iotd_Req.io_Data = h->diskchange_int;
-        h->diskchange_req->iotd_Req.io_Length = sizeof(struct Interrupt);
-        DoIO((struct IORequest *)h->diskchange_req);
-        DeleteIORequest((struct IORequest *)h->diskchange_req);
-    }
-    if (h->diskchange_int) FreeVec(h->diskchange_int);
-    if (h->diskchange_sig >= 0) FreeSignal(h->diskchange_sig);
-    while (h->notify_list) {
-        struct bfs_notify *next = h->notify_list->next;
-        FreeVec(h->notify_list);
-        h->notify_list = next;
-    }
-    if (h->snapshot_startup) {
-        /* Source-side pin cleanup owns this pre-registered entry. */
-        h->volnode = NULL;
-    } else {
-        RemoveVolumeNode(h);
-    }
-#ifdef BFS_TRACE
-    if (h->trace) FreeVec(h->trace);
-#endif
-    bfs_cache_destroy(&h->cache);
-    bfs_amiga_bio_release((amiga_bio_t *)(h + 1));
-#ifdef BFS_PERF_PROBE
-    bfs_perf_probe_close();
-#endif
-    CloseDevice((struct IORequest *)h->request);
-    DeleteIORequest((struct IORequest *)h->request);
-    DeleteMsgPort(h->devport);
-    if (h->snapshot_startup) ReleaseSnapshotPin(h);
-    if (h->shutdown_packet) ReplyPacket(h->shutdown_packet, h);
-    CloseLibrary((struct Library *)DOSBase);
-    FreeMem(h, sizeof(struct bfs_handler) + sizeof(amiga_bio_t));
+    RunHandler(h);
+    CloseHandler(h);
     return;
 
 fail_startup:
@@ -4594,13 +4760,5 @@ fail_startup:
         if (DOSBase) CloseLibrary((struct Library *)DOSBase);
         FreeMem(h, sizeof(struct bfs_handler) + sizeof(amiga_bio_t));
     }
-    {
-        struct MsgPort *replyport = pkt->dp_Port;
-        pkt->dp_Link->mn_Node.ln_Name = (char *)pkt;
-        pkt->dp_Link->mn_Node.ln_Succ = NULL;
-        pkt->dp_Link->mn_Node.ln_Pred = NULL;
-        pkt->dp_Port = &myproc->pr_MsgPort;
-        PutMsg(replyport, pkt->dp_Link);
-    }
-
+    ReplyPacketFrom(pkt, &myproc->pr_MsgPort);
 }

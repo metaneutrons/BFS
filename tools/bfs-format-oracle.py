@@ -243,7 +243,7 @@ def digest_file(image, superblock, inode):
                 break
             data = block_at(image, superblock, disk + index)
             if superblock["options"] & 1:
-                if be32(value, 8) == 0 or crc32(data) != be32(value, 8):
+                if be32(value, 8) and crc32(data) != be32(value, 8):
                     raise OracleError("data checksum mismatch")
             count = min(len(data), size - cursor)
             digest.update(data[:count])

@@ -27,19 +27,35 @@ typedef struct {
     bool crashed;
 } crashable_bio_t;
 
-static bfs_err_t crash_read(bfs_bio_t *bio, bfs_blk_t blk, void *buf) {
-    return bfs_bio_read(((crashable_bio_t *)bio)->inner, blk, buf);
-}
-static bfs_err_t crash_write(bfs_bio_t *bio, bfs_blk_t blk, const void *buf) {
+/* Freeze the durable prefix at the cut. The rest of the operation runs
+ * against volatile blocks, so a successful write is still readable until
+ * we abandon the instance. Each test uses one device at a time. */
+static uint8_t volatile_blocks[BLK_COUNT][BLK_SIZE];
+static bool volatile_valid[BLK_COUNT];
+
+static bfs_err_t crash_read(bfs_bio_t *bio, bfs_blk_t blk, void *buf)
+{
     crashable_bio_t *cb = (crashable_bio_t *)bio;
-    if (cb->crashed) return BFS_OK; /* silently lost */
-    cb->write_count++;
-    if (cb->write_count > cb->writes_before_crash) {
-        cb->crashed = true;
-        return BFS_OK; /* this write lost */
-    }
-    return bfs_bio_write(cb->inner, blk, buf);
+    if (blk >= BLK_COUNT) return BFS_ERR_INVAL;
+    if (!volatile_valid[blk]) return bfs_bio_read(cb->inner, blk, buf);
+    /* BIO callbacks read and write exactly one fixed-size block. */
+    memcpy(buf, volatile_blocks[blk], BLK_SIZE); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    return BFS_OK;
 }
+
+static bfs_err_t crash_write(bfs_bio_t *bio, bfs_blk_t blk, const void *buf)
+{
+    crashable_bio_t *cb = (crashable_bio_t *)bio;
+    if (blk >= BLK_COUNT) return BFS_ERR_INVAL;
+    if (++cb->write_count <= cb->writes_before_crash)
+        return bfs_bio_write(cb->inner, blk, buf);
+    cb->crashed = true;
+    /* BIO callbacks read and write exactly one fixed-size block. */
+    memcpy(volatile_blocks[blk], buf, BLK_SIZE); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    volatile_valid[blk] = true;
+    return BFS_OK;
+}
+
 static bfs_err_t crash_sync(bfs_bio_t *bio) {
     crashable_bio_t *cb = (crashable_bio_t *)bio;
     if (cb->crashed) return BFS_OK;
@@ -59,6 +75,7 @@ static void crashable_init(crashable_bio_t *cb, bfs_bio_t *inner, uint32_t write
     cb->inner = inner;
     cb->writes_before_crash = writes;
     cb->write_count = 0;
+    memset(volatile_valid, 0, sizeof(volatile_valid));
     cb->crashed = false;
 }
 
@@ -68,11 +85,12 @@ static void crashable_init(crashable_bio_t *cb, bfs_bio_t *inner, uint32_t write
 static void make_baseline(void) {
     unlink(TEST_IMG);
     bfs_bio_t *bio = bio_emu_create(TEST_IMG, BLK_SIZE, BLK_COUNT);
-    bfs_fs_format(bio, "Crash", 0);
+    TEST_ASSERT(bio != NULL);
+    TEST_ASSERT_EQ(bfs_fs_format(bio, "Crash", 0), BFS_OK);
     bfs_fs_t fs;
-    bfs_fs_mount(&fs, bio);
-    bfs_fs_sync(&fs);
-    bfs_fs_unmount(&fs);
+    TEST_ASSERT_EQ(bfs_fs_mount(&fs, bio), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_unmount(&fs), BFS_OK);
     bfs_bio_close(bio);
 }
 
@@ -80,33 +98,38 @@ static void make_baseline(void) {
 static void make_baseline_with_file(void) {
     unlink(TEST_IMG);
     bfs_bio_t *bio = bio_emu_create(TEST_IMG, BLK_SIZE, BLK_COUNT);
-    bfs_fs_format(bio, "Crash", 0);
+    TEST_ASSERT(bio != NULL);
+    TEST_ASSERT_EQ(bfs_fs_format(bio, "Crash", 0), BFS_OK);
     bfs_fs_t fs;
-    bfs_fs_mount(&fs, bio);
+    TEST_ASSERT_EQ(bfs_fs_mount(&fs, bio), BFS_OK);
     uint32_t ino;
-    bfs_fs_create_file(&fs, BFS_ROOT_INO, "existing", 8, &ino);
+    TEST_ASSERT_EQ(bfs_fs_create_file(&fs, BFS_ROOT_INO, "existing", 8, &ino), BFS_OK);
     bfs_file_t f;
-    bfs_file_open(&f, &fs, ino);
+    TEST_ASSERT_EQ(bfs_file_open(&f, &fs, ino), BFS_OK);
     uint8_t data[BLK_SIZE];
     memset(data, 0xAA, BLK_SIZE);
-    bfs_file_write(&f, data, BLK_SIZE);
-    bfs_fs_sync(&fs);
-    bfs_fs_unmount(&fs);
+    TEST_ASSERT_EQ(bfs_file_write(&f, data, BLK_SIZE), sizeof(data));
+    TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_unmount(&fs), BFS_OK);
     bfs_bio_close(bio);
 }
 
 /* Count writes an operation takes (run with no crash limit) */
 static uint32_t count_op_writes(void (*op)(bfs_fs_t *fs)) {
     bfs_bio_t *bio = bio_emu_open(TEST_IMG, BLK_SIZE);
+    if (!bio) return 0;
     crashable_bio_t cb;
     crashable_init(&cb, bio, UINT32_MAX);
     bfs_fs_t fs;
-    bfs_fs_mount(&fs, &cb.base);
+    if (bfs_fs_mount(&fs, &cb.base) != BFS_OK) {
+        bfs_bio_close(bio);
+        return 0;
+    }
     /* Reset counter AFTER mount (mount does its own writes) */
     cb.write_count = 0;
     op(&fs);
     uint32_t writes = cb.write_count;
-    bfs_fs_unmount(&fs);
+    if (bfs_fs_unmount(&fs) != BFS_OK) writes = 0;
     bfs_bio_close(bio);
     return writes;
 }
@@ -116,39 +139,44 @@ static bool verify_after_crash(void) {
     bfs_bio_t *bio = bio_emu_open(TEST_IMG, BLK_SIZE);
     if (!bio) return false;
     bfs_fs_t fs;
-    bfs_err_t err = bfs_fs_mount(&fs, bio);
-    if (err == BFS_ERR_CORRUPT) { bfs_bio_close(bio); return false; }
-    if (err == BFS_OK) bfs_fs_unmount(&fs);
+    bool valid = bfs_fs_mount_readonly(&fs, bio) == BFS_OK;
+    if (valid) {
+        bfs_fsck_report_t report;
+        valid = bfs_fs_check(&fs, false, &report) == BFS_OK && !report.errors;
+        if (bfs_fs_unmount(&fs) != BFS_OK) valid = false;
+    }
     bfs_bio_close(bio);
-    return true;
+    return valid;
 }
 
 /* ── Tests ─────────────────────────────────────────────────── */
 
 static void op_create_file(bfs_fs_t *fs) {
     uint32_t ino;
-    bfs_fs_create_file(fs, BFS_ROOT_INO, "newfile", 7, &ino);
-    bfs_fs_sync(fs);
+    TEST_ASSERT_EQ(bfs_fs_create_file(fs, BFS_ROOT_INO, "newfile", 7, &ino), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_sync(fs), BFS_OK);
 }
 
 static void test_crash_during_create(void)
 {
     make_baseline();
     uint32_t n = count_op_writes(op_create_file);
-    if (n > 15) n = 15; /* cap for speed */
+    TEST_ASSERT(n > 0);
 
-    for (uint32_t cp = 1; cp <= n; cp++) {
+    for (uint32_t cp = 0; cp <= n; cp++) {
         make_baseline(); /* fresh start each time */
         bfs_bio_t *bio = bio_emu_open(TEST_IMG, BLK_SIZE);
+        TEST_ASSERT(bio != NULL);
         crashable_bio_t cb;
         crashable_init(&cb, bio, UINT32_MAX);
         bfs_fs_t fs;
-        bfs_fs_mount(&fs, &cb.base);
+        TEST_ASSERT_EQ(bfs_fs_mount(&fs, &cb.base), BFS_OK);
         cb.write_count = 0;
         cb.writes_before_crash = cp;
         uint32_t ino;
-        bfs_fs_create_file(&fs, BFS_ROOT_INO, "newfile", 7, &ino);
-        bfs_fs_sync(&fs);
+        TEST_ASSERT_EQ(bfs_fs_create_file(&fs, BFS_ROOT_INO, "newfile", 7, &ino), BFS_OK);
+        TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+        TEST_ASSERT_EQ(cb.crashed, cp < n);
         bfs_fs_abandon(&fs);
         bfs_bio_close(bio);
         TEST_ASSERT(verify_after_crash());
@@ -157,27 +185,29 @@ static void test_crash_during_create(void)
 }
 
 static void op_delete_file(bfs_fs_t *fs) {
-    bfs_fs_delete_file(fs, BFS_ROOT_INO, "existing", 8);
-    bfs_fs_sync(fs);
+    TEST_ASSERT_EQ(bfs_fs_delete_file(fs, BFS_ROOT_INO, "existing", 8), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_sync(fs), BFS_OK);
 }
 
 static void test_crash_during_delete(void)
 {
     make_baseline_with_file();
     uint32_t n = count_op_writes(op_delete_file);
-    if (n > 15) n = 15;
+    TEST_ASSERT(n > 0);
 
-    for (uint32_t cp = 1; cp <= n; cp++) {
+    for (uint32_t cp = 0; cp <= n; cp++) {
         make_baseline_with_file();
         bfs_bio_t *bio = bio_emu_open(TEST_IMG, BLK_SIZE);
+        TEST_ASSERT(bio != NULL);
         crashable_bio_t cb;
         crashable_init(&cb, bio, UINT32_MAX);
         bfs_fs_t fs;
-        bfs_fs_mount(&fs, &cb.base);
+        TEST_ASSERT_EQ(bfs_fs_mount(&fs, &cb.base), BFS_OK);
         cb.write_count = 0;
         cb.writes_before_crash = cp;
-        bfs_fs_delete_file(&fs, BFS_ROOT_INO, "existing", 8);
-        bfs_fs_sync(&fs);
+        TEST_ASSERT_EQ(bfs_fs_delete_file(&fs, BFS_ROOT_INO, "existing", 8), BFS_OK);
+        TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+        TEST_ASSERT_EQ(cb.crashed, cp < n);
         bfs_fs_abandon(&fs);
         bfs_bio_close(bio);
         TEST_ASSERT(verify_after_crash());
@@ -187,34 +217,36 @@ static void test_crash_during_delete(void)
 
 static void op_write_file(bfs_fs_t *fs) {
     bfs_file_t f;
-    bfs_file_open(&f, fs, 2); /* inode 2 = first created file */
+    TEST_ASSERT_EQ(bfs_file_open(&f, fs, 2), BFS_OK); /* inode 2 = first created file */
     uint8_t data[BLK_SIZE];
     memset(data, 0xBB, BLK_SIZE);
-    bfs_file_write(&f, data, BLK_SIZE);
-    bfs_fs_sync(fs);
+    TEST_ASSERT_EQ(bfs_file_write(&f, data, BLK_SIZE), sizeof(data));
+    TEST_ASSERT_EQ(bfs_fs_sync(fs), BFS_OK);
 }
 
 static void test_crash_during_write(void)
 {
     make_baseline_with_file();
     uint32_t n = count_op_writes(op_write_file);
-    if (n > 15) n = 15;
+    TEST_ASSERT(n > 0);
 
-    for (uint32_t cp = 1; cp <= n; cp++) {
+    for (uint32_t cp = 0; cp <= n; cp++) {
         make_baseline_with_file();
         bfs_bio_t *bio = bio_emu_open(TEST_IMG, BLK_SIZE);
+        TEST_ASSERT(bio != NULL);
         crashable_bio_t cb;
         crashable_init(&cb, bio, UINT32_MAX);
         bfs_fs_t fs;
-        bfs_fs_mount(&fs, &cb.base);
+        TEST_ASSERT_EQ(bfs_fs_mount(&fs, &cb.base), BFS_OK);
         cb.write_count = 0;
         cb.writes_before_crash = cp;
         bfs_file_t f;
-        bfs_file_open(&f, &fs, 2);
+        TEST_ASSERT_EQ(bfs_file_open(&f, &fs, 2), BFS_OK);
         uint8_t data[BLK_SIZE];
         memset(data, 0xBB, BLK_SIZE);
-        bfs_file_write(&f, data, BLK_SIZE);
-        bfs_fs_sync(&fs);
+        TEST_ASSERT_EQ(bfs_file_write(&f, data, BLK_SIZE), sizeof(data));
+        TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+        TEST_ASSERT_EQ(cb.crashed, cp < n);
         bfs_fs_abandon(&fs);
         bfs_bio_close(bio);
         TEST_ASSERT(verify_after_crash());
@@ -225,12 +257,12 @@ static void test_crash_during_write(void)
 static void op_append_multiple(bfs_fs_t *fs)
 {
     bfs_file_t file;
-    bfs_file_open(&file, fs, 2);
+    TEST_ASSERT_EQ(bfs_file_open(&file, fs, 2), BFS_OK);
     uint8_t data[4u * BLK_SIZE];
     for (uint32_t block = 0; block < 4; block++)
         memset(data + (size_t)block * BLK_SIZE, (int)(0xB0u + block), BLK_SIZE);
-    bfs_file_append(&file, data, sizeof(data));
-    bfs_fs_sync(fs);
+    TEST_ASSERT_EQ(bfs_file_append(&file, data, sizeof(data)), sizeof(data));
+    TEST_ASSERT_EQ(bfs_fs_sync(fs), BFS_OK);
 }
 
 static bool batch_append_contents_valid(bfs_fs_t *fs)
@@ -305,8 +337,10 @@ static void test_crash_during_batch_append(void)
         cb.write_count = 0;
         cb.writes_before_crash = cut;
         op_append_multiple(&fs);
+        TEST_ASSERT_EQ(cb.crashed, cut < count);
         bfs_fs_abandon(&fs);
         bfs_bio_close(bio);
+        TEST_ASSERT(verify_after_crash());
         bool valid = verify_batch_append_after_crash();
         if (!valid) fprintf(stderr, "batch append crash cut: %u/%u\n", cut, count);
         TEST_ASSERT(valid);
@@ -337,9 +371,9 @@ static void make_baseline_with_delete_batch(void)
 static void op_delete_batch(bfs_fs_t *fs)
 {
     for (uint32_t i = 0; i < 6; i++) {
-        (void)bfs_fs_delete_file(fs, BFS_ROOT_INO, delete_batch_names[i], 6);
+        TEST_ASSERT_EQ(bfs_fs_delete_file(fs, BFS_ROOT_INO, delete_batch_names[i], 6), BFS_OK);
     }
-    (void)bfs_fs_sync(fs);
+    TEST_ASSERT_EQ(bfs_fs_sync(fs), BFS_OK);
 }
 
 static bool verify_delete_batch_after_crash(void)
@@ -391,8 +425,10 @@ static void test_crash_during_batch_reclaim(void)
         cb.write_count = 0;
         cb.writes_before_crash = cut;
         op_delete_batch(&fs);
+        TEST_ASSERT_EQ(cb.crashed, cut < count);
         bfs_fs_abandon(&fs);
         bfs_bio_close(bio);
+        TEST_ASSERT(verify_after_crash());
         bool valid = verify_delete_batch_after_crash();
         if (!valid) fprintf(stderr, "batch reclaim crash cut: %u/%u\n", cut, count);
         TEST_ASSERT(valid);
@@ -405,30 +441,33 @@ static void test_crash_during_sync(void)
     make_baseline();
     /* Create file without syncing, then sync with crash */
     bfs_bio_t *bio = bio_emu_open(TEST_IMG, BLK_SIZE);
+    TEST_ASSERT(bio != NULL);
     crashable_bio_t cb;
     crashable_init(&cb, bio, UINT32_MAX);
     bfs_fs_t fs;
-    bfs_fs_mount(&fs, &cb.base);
+    TEST_ASSERT_EQ(bfs_fs_mount(&fs, &cb.base), BFS_OK);
     uint32_t ino;
-    bfs_fs_create_file(&fs, BFS_ROOT_INO, "unsaved", 7, &ino);
+    TEST_ASSERT_EQ(bfs_fs_create_file(&fs, BFS_ROOT_INO, "unsaved", 7, &ino), BFS_OK);
     cb.write_count = 0;
     uint32_t n = 0;
     /* Count sync writes */
-    bfs_fs_sync(&fs);
+    TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
     n = cb.write_count;
-    bfs_fs_unmount(&fs);
+    TEST_ASSERT_EQ(bfs_fs_unmount(&fs), BFS_OK);
     bfs_bio_close(bio);
-    if (n > 10) n = 10;
+    TEST_ASSERT(n > 0);
 
-    for (uint32_t cp = 1; cp <= n; cp++) {
+    for (uint32_t cp = 0; cp <= n; cp++) {
         make_baseline();
         bio = bio_emu_open(TEST_IMG, BLK_SIZE);
+        TEST_ASSERT(bio != NULL);
         crashable_init(&cb, bio, UINT32_MAX);
-        bfs_fs_mount(&fs, &cb.base);
-        bfs_fs_create_file(&fs, BFS_ROOT_INO, "unsaved", 7, &ino);
+        TEST_ASSERT_EQ(bfs_fs_mount(&fs, &cb.base), BFS_OK);
+        TEST_ASSERT_EQ(bfs_fs_create_file(&fs, BFS_ROOT_INO, "unsaved", 7, &ino), BFS_OK);
         cb.write_count = 0;
         cb.writes_before_crash = cp;
-        bfs_fs_sync(&fs);
+        TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+        TEST_ASSERT_EQ(cb.crashed, cp < n);
         bfs_fs_abandon(&fs);
         bfs_bio_close(bio);
         TEST_ASSERT(verify_after_crash());

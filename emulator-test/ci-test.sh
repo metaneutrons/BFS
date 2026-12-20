@@ -15,6 +15,7 @@ aros_dir=${BFS_AROS_DIR:-"$runtime_dir/aros"}
 handler=${BFS_HANDLER:-"$build_dir/amiga/bfshandler"}
 test_binary=${BFS_TEST_BINARY:-"$build_dir/amiga/bfs-test"}
 bfs=${BFS_CLI:-"$build_dir/host/bfs"}
+guest_cli=${BFS_GUEST_CLI:-}
 fixture=${BFS_TEST_HDF:-}
 timeout_seconds=${BFS_TEST_TIMEOUT:-1800}
 profile=${BFS_TEST_PROFILE:-full}
@@ -89,6 +90,16 @@ if [[ "$profile" == quick ]]; then
     fi
 fi
 
+if [[ -n "$guest_cli" ]]; then
+    cp "$guest_cli" "$system_dir/C/bfs"
+    {
+        printf 'C:bfs info DH1: >SYS:release-info.txt\n'
+        printf 'C:bfs check DH1: >SYS:release-check.txt\n'
+        cat "$system_dir/S/Startup-Sequence"
+    } > "$run_dir/guest-startup"
+    cp "$run_dir/guest-startup" "$system_dir/S/Startup-Sequence"
+fi
+
 if [[ -n "$fixture" ]]; then
     cp "$fixture" "$hdf"
 else
@@ -103,7 +114,9 @@ fsuae_write_config "$config"
 
 digest=(shasum -a 256)
 if command -v sha256sum >/dev/null 2>&1; then digest=(sha256sum); fi
-"${digest[@]}" "$system_dir/L/bfshandler" "$system_dir/C/bfs-test" "${rom_files[@]}"
+inputs=("$system_dir/L/bfshandler" "$system_dir/C/bfs-test" "${rom_files[@]}")
+if [[ -n "$guest_cli" ]]; then inputs+=("$system_dir/C/bfs"); fi
+"${digest[@]}" "${inputs[@]}" | tee "$run_dir/executed.sha256"
 
 printf 'Starting FS-UAE integration test with a %ss timeout.\n' "$timeout_seconds"
 fsuae_command "$config"
@@ -112,3 +125,9 @@ FSEMU_AUDIO_DRIVER=null python3 "$script_dir/ci_runner.py" \
     --filter "$filter" \
     --timeout "$timeout_seconds" --inventory "$run_dir/test-cases.def" \
     -- "${FSUAE_COMMAND[@]}"
+
+if [[ -n "$guest_cli" ]]; then
+    grep -Eq '^Volume: +BFSTest$' "$system_dir/release-info.txt"
+    grep -Fxq 'CLEAN' "$system_dir/release-check.txt"
+    printf 'Packaged CLI verified BFSTest and reported CLEAN.\n'
+fi

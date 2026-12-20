@@ -7,14 +7,9 @@
 #include <dos/filehandler.h>
 #include "bfs_bio.h"
 #include "bfs_superblock.h"
+#include "amiga_dma.h"
 
-/* A memory address as an integer. 64-bit AROS has 64-bit addresses and a
- * pointer-sized de_Mask. */
-#ifdef BFS_AROS
-typedef IPTR bfs_amiga_addr_t;
-#else
-typedef ULONG bfs_amiga_addr_t;
-#endif
+typedef bfs_amiga_dma_addr_t bfs_amiga_addr_t;
 
 typedef struct amiga_bio {
     bfs_bio_t base;
@@ -24,25 +19,33 @@ typedef struct amiga_bio {
     uint32_t sector_size;
     uint64_t total_sectors;
     UWORD access_mode;
+    /* Set after successful probing to avoid division in ordinary block I/O. */
+    // cppcheck-suppress unusedStructMember
+    uint32_t dma_block_size;
     /* Accessed by the write path in amiga_bio.c. */
     // cppcheck-suppress unusedStructMember
     bool read_only;
     /* Read by the change-state check in amiga_bio.c. */
     // cppcheck-suppress unusedStructMember
     bool removable;
-    /* DMA limits from the DosEnvec, used by multi-block transfers. A zero
-     * mask means the Mountlist gave none: caller memory is then bounced. */
+    /* DMA limits from the DosEnvec. An absent Mask always uses BufMemType for
+     * caller buffers. An explicit zero Mask is rejected as impossible. */
     // cppcheck-suppress unusedStructMember
     ULONG max_transfer;
     // cppcheck-suppress unusedStructMember
     bfs_amiga_addr_t mask;
     // cppcheck-suppress unusedStructMember
+    bool mask_present;
+    // cppcheck-suppress unusedStructMember
     ULONG buf_mem_type;
-    /* One block of device-suitable memory for bounced transfers. */
+    /* One usable block and its allocation, which may include alignment slack. */
     // cppcheck-suppress unusedStructMember
     UBYTE *bounce;
     // cppcheck-suppress unusedStructMember
     ULONG bounce_size;
+    // cppcheck-suppress unusedStructMember
+    UBYTE *bounce_allocation;
+    ULONG bounce_allocation_size;
 } amiga_bio_t;
 
 bfs_err_t bfs_amiga_bio_init(amiga_bio_t *ab, struct IOExtTD *request,

@@ -23,6 +23,13 @@ int bfs_check_command(const char *drive)
         return 20;
     }
 
+    /* The estimate is advisory. Older handlers still support CHECK. */
+    bfs_cli_word_t minimum = DoPkt(port, BFS_ACTION_CHECK_MINIMUM, 0, 0, 0, 0, 0);
+    if (minimum > 0) {
+        bfs_put("Check needs at least ");
+        bfs_putu64(minimum, 0);
+        bfs_put(" bytes plus variable workspace.\n");
+    }
     if (!DoPkt(port, BFS_ACTION_CHECK, BFS_CLI_PTR(report), sizeof(report), 0, 0, 0)) {
         PrintFault(IoErr(), DOS_CSTR("bfs"));
         FreeDeviceProc(device);

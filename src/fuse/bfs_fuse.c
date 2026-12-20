@@ -27,8 +27,17 @@
 
 #define BFS_FUSE_ESCAPE_PREFIX "@bfs-hex-"
 #define BFS_FUSE_ESCAPE_PREFIX_LEN 9u
+#define BFS_FUSE_LONG_NAME_PREFIX "@bfs-h:"
+#define BFS_FUSE_LONG_NAME_PREFIX_LEN 7u
+#define BFS_FUSE_POSITION_PREFIX "@bfs-hex-@"
+#define BFS_FUSE_POSITION_PREFIX_LEN 10u
+#define BFS_FUSE_POSITION_NAME_LEN 40u
+#define BFS_FUSE_MAX_COOKIE (UINT64_C(3) + UINT64_C(0x0000FFFFFFFFFFFF))
 #define BFS_FUSE_COMMENT_MAX 79u
 #define BFS_FUSE_MAX_REPLY (16u * 1024u * 1024u)
+
+typedef struct bfs_fuse_dir_handle bfs_fuse_dir_handle_t;
+typedef struct bfs_fuse_dir_version bfs_fuse_dir_version_t;
 
 typedef struct {
     bfs_fs_t fs;
@@ -38,6 +47,8 @@ typedef struct {
     bfs_dir_tree_t *dir_tree;
     bfs_btree_t *inode_tree;
     struct bfs_fuse_file_handle *handles;
+    bfs_fuse_dir_handle_t *directory_handles;
+    bfs_fuse_dir_version_t *directory_versions;
     bool read_only;
 } bfs_fuse_ctx_t;
 
@@ -47,6 +58,22 @@ typedef struct bfs_fuse_file_handle {
     bool append;
     struct bfs_fuse_file_handle *next;
 } bfs_fuse_file_handle_t;
+
+struct bfs_fuse_dir_handle {
+    uint32_t inode;
+    uint64_t generation;
+    uint64_t observed_generation;
+    bool generation_observed;
+    bool generation_exhausted;
+    bfs_fuse_dir_handle_t *next;
+};
+
+struct bfs_fuse_dir_version {
+    uint32_t inode;
+    uint64_t generation;
+    bool exhausted;
+    bfs_fuse_dir_version_t *next;
+};
 
 typedef struct {
     const char *name;
@@ -148,12 +175,179 @@ static bool copy_bytes(char *destination, size_t capacity, size_t *offset,
     return true;
 }
 
-/* Decode only a complete escape. A malformed escape remains a direct name. */
-static bfs_err_t decode_name(const char *name, char raw[BFS_NAME_MAX], uint8_t *length)
+static bfs_fuse_dir_version_t *find_directory_version(const bfs_fuse_ctx_t *ctx,
+                                                       uint32_t directory)
+{
+    for (bfs_fuse_dir_version_t *version = ctx->directory_versions; version;
+         version = version->next)
+        if (version->inode == directory) return version;
+    return NULL;
+}
+
+static bfs_fuse_dir_version_t *ensure_directory_version(bfs_fuse_ctx_t *ctx,
+                                                         uint32_t directory,
+                                                         uint64_t initial_generation)
+{
+    bfs_fuse_dir_version_t *version = find_directory_version(ctx, directory);
+    if (version) return version;
+    version = calloc(1, sizeof(*version));
+    if (!version) return NULL;
+    version->inode = directory;
+    version->generation = initial_generation;
+    version->next = ctx->directory_versions;
+    ctx->directory_versions = version;
+    /* A version record may be created after some directory handles were opened.
+     * Bring them to the shared generation and leave their observed value alone
+     * so a nonzero old cookie is rejected. */
+    for (bfs_fuse_dir_handle_t *handle = ctx->directory_handles; handle;
+         handle = handle->next) {
+        if (handle->inode == directory) {
+            handle->generation = initial_generation;
+            handle->generation_exhausted = version->exhausted;
+        }
+    }
+    return version;
+}
+
+static void note_directory_mutation(bfs_fuse_ctx_t *ctx, uint32_t directory)
+{
+    bfs_fuse_dir_version_t *version = find_directory_version(ctx, directory);
+    if (version) {
+        if (version->generation == UINT64_MAX) version->exhausted = true;
+        else version->generation++;
+        for (bfs_fuse_dir_handle_t *handle = ctx->directory_handles; handle;
+             handle = handle->next) {
+            if (handle->inode == directory) {
+                handle->generation = version->generation;
+                handle->generation_exhausted = version->exhausted;
+            }
+        }
+    } else {
+        for (bfs_fuse_dir_handle_t *handle = ctx->directory_handles; handle;
+             handle = handle->next) {
+            if (handle->inode != directory) continue;
+            if (handle->generation == UINT64_MAX) handle->generation_exhausted = true;
+            else handle->generation++;
+        }
+    }
+}
+
+static bool parse_hex_u64(const char *text, size_t count, uint64_t *value_out)
+{
+    uint64_t value = 0;
+    for (size_t index = 0; index < count; index++) {
+        uint8_t digit;
+        if (!ascii_hex((uint8_t)text[index], &digit)) return false;
+        value = (value << 4) | digit;
+    }
+    *value_out = value;
+    return true;
+}
+
+typedef struct {
+    bfs_dir_pos_t wanted;
+    char name[BFS_NAME_MAX];
+    uint8_t name_length;
+    bool found;
+    bool invalid_name;
+} position_lookup_t;
+
+static bool find_position_cb(const char *name, uint8_t name_length, uint32_t inode,
+                             uint32_t entry_type, const bfs_dir_pos_t *position,
+                             void *opaque)
+{
+    (void)inode;
+    (void)entry_type;
+    position_lookup_t *lookup = opaque;
+    /* The scan starts immediately before the wanted key. A mismatch
+     * proves that the key is absent. */
+    if (position->hash != lookup->wanted.hash ||
+        position->ordinal != lookup->wanted.ordinal)
+        return false;
+    size_t copied = 0;
+    if (!copy_bytes(lookup->name, sizeof(lookup->name), &copied, name, name_length)) {
+        lookup->invalid_name = true;
+        return false;
+    }
+    lookup->name_length = name_length;
+    lookup->found = true;
+    return false;
+}
+
+static bfs_err_t decode_position_name(const bfs_fuse_ctx_t *ctx, uint32_t directory,
+                                      const char *name, char raw[BFS_NAME_MAX],
+                                      uint8_t *length)
+{
+    size_t name_length = strnlen(name, BFS_FUSE_POSITION_NAME_LEN + 1u);
+    uint64_t generation, hash, ordinal;
+    if (name_length != BFS_FUSE_POSITION_NAME_LEN ||
+        memcmp(name, BFS_FUSE_POSITION_PREFIX, BFS_FUSE_POSITION_PREFIX_LEN) != 0 ||
+        name[26] != '-' || name[35] != '-' ||
+        !parse_hex_u64(name + 10, 16, &generation) ||
+        !parse_hex_u64(name + 27, 8, &hash) ||
+        !parse_hex_u64(name + 36, 4, &ordinal))
+        return BFS_ERR_NOTFOUND;
+
+    bfs_fuse_dir_version_t *version = find_directory_version(ctx, directory);
+    if (!version || version->exhausted || version->generation != generation)
+        return BFS_ERR_NOTFOUND;
+
+    position_lookup_t lookup = {
+        .wanted = { (uint32_t)hash, (uint16_t)ordinal },
+    };
+    bfs_dir_pos_t predecessor;
+    const bfs_dir_pos_t *after = NULL;
+    if (lookup.wanted.ordinal != 0) {
+        predecessor.hash = lookup.wanted.hash;
+        predecessor.ordinal = (uint16_t)(lookup.wanted.ordinal - 1u);
+        after = &predecessor;
+    } else if (lookup.wanted.hash != 0) {
+        predecessor.hash = lookup.wanted.hash - 1u;
+        predecessor.ordinal = UINT16_MAX;
+        after = &predecessor;
+    }
+    bfs_err_t error = bfs_dir_scan_cursor_pos(ctx->dir_tree, NULL, directory,
+                                              after, find_position_cb, &lookup);
+    if (error != BFS_OK) return error;
+    if (lookup.invalid_name) return BFS_ERR_CORRUPT;
+    if (!lookup.found) return BFS_ERR_NOTFOUND;
+    size_t copied = 0;
+    if (!copy_bytes(raw, BFS_NAME_MAX, &copied, lookup.name, lookup.name_length))
+        return BFS_ERR_OVERFLOW;
+    *length = lookup.name_length;
+    return BFS_OK;
+}
+
+/* Decode the legacy hex form, the compact long-prefix form, or a position
+ * alias for a long name that cannot be represented as one Linux component. */
+static bfs_err_t decode_name(const bfs_fuse_ctx_t *ctx, uint32_t directory,
+                             const char *name, char raw[BFS_NAME_MAX], uint8_t *length)
 {
     if (!name || !length) return BFS_ERR_INVAL;
     size_t direct_length = strnlen(name, BFS_NAME_MAX + 1u);
     if (direct_length == 0 || direct_length > BFS_NAME_MAX) return BFS_ERR_INVAL;
+
+    if (direct_length == BFS_FUSE_POSITION_NAME_LEN &&
+        memcmp(name, BFS_FUSE_POSITION_PREFIX, BFS_FUSE_POSITION_PREFIX_LEN) == 0) {
+        /* An invalid or stale alias must never resolve to a direct name. */
+        return decode_position_name(ctx, directory, name, raw, length);
+    }
+
+    if (direct_length >= BFS_FUSE_LONG_NAME_PREFIX_LEN &&
+        memcmp(name, BFS_FUSE_LONG_NAME_PREFIX, BFS_FUSE_LONG_NAME_PREFIX_LEN) == 0) {
+        size_t tail_length = direct_length - BFS_FUSE_LONG_NAME_PREFIX_LEN;
+        size_t raw_length = BFS_FUSE_ESCAPE_PREFIX_LEN + tail_length;
+        if (raw_length > 123u && raw_length <= BFS_NAME_MAX) {
+            size_t copied = 0;
+            if (!copy_bytes(raw, BFS_NAME_MAX, &copied, BFS_FUSE_ESCAPE_PREFIX,
+                            BFS_FUSE_ESCAPE_PREFIX_LEN) ||
+                !copy_bytes(raw, BFS_NAME_MAX, &copied,
+                            name + BFS_FUSE_LONG_NAME_PREFIX_LEN, tail_length))
+                return BFS_ERR_OVERFLOW;
+            *length = (uint8_t)raw_length;
+            return BFS_OK;
+        }
+    }
 
     if (direct_length <= BFS_FUSE_ESCAPE_PREFIX_LEN ||
         memcmp(name, BFS_FUSE_ESCAPE_PREFIX, BFS_FUSE_ESCAPE_PREFIX_LEN) != 0 ||
@@ -181,31 +375,76 @@ static bfs_err_t decode_name(const char *name, char raw[BFS_NAME_MAX], uint8_t *
     return BFS_OK;
 }
 
-static bfs_err_t encode_name(const char *raw, uint8_t raw_length,
-                             char encoded[2u * BFS_NAME_MAX + BFS_FUSE_ESCAPE_PREFIX_LEN + 1u])
+static void encode_hex_digits(char *encoded, uint64_t value, uint8_t digits)
 {
     static const char hex[] = "0123456789ABCDEF";
-    if (!raw || raw_length == 0) return BFS_ERR_INVAL;
+    for (uint8_t index = 0; index < digits; index++) {
+        uint8_t shift = (uint8_t)(4u * (digits - index - 1u));
+        encoded[index] = hex[(value >> shift) & 0x0fu];
+    }
+}
+
+static bfs_err_t write_position_name(const bfs_fuse_dir_version_t *version,
+                                     const bfs_dir_pos_t *position,
+                                     char *encoded, size_t capacity)
+{
+    if (capacity <= BFS_FUSE_POSITION_NAME_LEN) return BFS_ERR_OVERFLOW;
+    size_t copied = 0;
+    if (!copy_bytes(encoded, capacity, &copied, BFS_FUSE_POSITION_PREFIX,
+                    BFS_FUSE_POSITION_PREFIX_LEN))
+        return BFS_ERR_OVERFLOW;
+    encode_hex_digits(encoded + copied, version->generation, 16);
+    copied += 16;
+    encoded[copied++] = '-';
+    encode_hex_digits(encoded + copied, position->hash, 8);
+    copied += 8;
+    encoded[copied++] = '-';
+    encode_hex_digits(encoded + copied, position->ordinal, 4);
+    copied += 4;
+    encoded[copied] = '\0';
+    return BFS_OK;
+}
+
+static bfs_err_t encode_position_name(bfs_fuse_ctx_t *ctx, uint32_t directory,
+                                      uint64_t generation, const bfs_dir_pos_t *position,
+                                      char *encoded, size_t capacity)
+{
+    bfs_fuse_dir_version_t *version = ensure_directory_version(ctx, directory, generation);
+    if (!version) return BFS_ERR_NOMEM;
+    if (version->exhausted) return BFS_ERR_OVERFLOW;
+    return write_position_name(version, position, encoded, capacity);
+}
+
+static bool name_is_direct(const char *raw, uint8_t raw_length)
+{
     bool direct = raw_length != 1 || raw[0] != '.';
     direct = direct && !(raw_length == 2 && raw[0] == '.' && raw[1] == '.');
     direct = direct && (raw_length < BFS_FUSE_ESCAPE_PREFIX_LEN ||
                         memcmp(raw, BFS_FUSE_ESCAPE_PREFIX, BFS_FUSE_ESCAPE_PREFIX_LEN) != 0);
     for (uint8_t index = 0; index < raw_length && direct; index++)
-        direct = raw[index] != '\0' && raw[index] != '/';
+        direct = raw[index] != '\0' && raw[index] != '/' && raw[index] != ':';
+    return direct;
+}
 
-    if (direct) {
-        size_t copied = 0;
-        if (!copy_bytes(encoded, 2u * BFS_NAME_MAX + BFS_FUSE_ESCAPE_PREFIX_LEN + 1u,
-                        &copied, raw, raw_length))
-            return BFS_ERR_OVERFLOW;
-        encoded[raw_length] = '\0';
-        return BFS_OK;
-    }
+static bool name_can_use_compact_prefix(const char *raw, uint8_t raw_length)
+{
+    if (raw_length <= 123u ||
+        memcmp(raw, BFS_FUSE_ESCAPE_PREFIX, BFS_FUSE_ESCAPE_PREFIX_LEN) != 0)
+        return false;
+    for (uint8_t index = BFS_FUSE_ESCAPE_PREFIX_LEN; index < raw_length; index++)
+        if (raw[index] == '\0' || raw[index] == '/' || raw[index] == ':') return false;
+    return true;
+}
+
+static bfs_err_t encode_hex_name(const char *raw, uint8_t raw_length,
+                                 char *encoded, size_t capacity)
+{
+    static const char hex[] = "0123456789ABCDEF";
     size_t encoded_length = BFS_FUSE_ESCAPE_PREFIX_LEN + (size_t)raw_length * 2u;
-    if (encoded_length > 255u) return BFS_ERR_OVERFLOW;
+    if (encoded_length >= capacity) return BFS_ERR_OVERFLOW;
     size_t copied = 0;
-    if (!copy_bytes(encoded, 2u * BFS_NAME_MAX + BFS_FUSE_ESCAPE_PREFIX_LEN + 1u,
-                    &copied, BFS_FUSE_ESCAPE_PREFIX, BFS_FUSE_ESCAPE_PREFIX_LEN))
+    if (!copy_bytes(encoded, capacity, &copied, BFS_FUSE_ESCAPE_PREFIX,
+                    BFS_FUSE_ESCAPE_PREFIX_LEN))
         return BFS_ERR_OVERFLOW;
     for (uint8_t index = 0; index < raw_length; index++) {
         uint8_t value = (uint8_t)raw[index];
@@ -214,6 +453,40 @@ static bfs_err_t encode_name(const char *raw, uint8_t raw_length,
     }
     encoded[encoded_length] = '\0';
     return BFS_OK;
+}
+
+static bfs_err_t encode_name(bfs_fuse_ctx_t *ctx, uint32_t directory,
+                             uint64_t generation, const char *raw, uint8_t raw_length,
+                             const bfs_dir_pos_t *position,
+                             char encoded[2u * BFS_NAME_MAX + BFS_FUSE_ESCAPE_PREFIX_LEN + 1u])
+{
+    if (!ctx || !raw || raw_length == 0) return BFS_ERR_INVAL;
+    size_t capacity = 2u * BFS_NAME_MAX + BFS_FUSE_ESCAPE_PREFIX_LEN + 1u;
+    if (name_is_direct(raw, raw_length)) {
+        size_t copied = 0;
+        if (!copy_bytes(encoded, capacity, &copied, raw, raw_length)) return BFS_ERR_OVERFLOW;
+        encoded[raw_length] = '\0';
+        return BFS_OK;
+    }
+
+    if (name_can_use_compact_prefix(raw, raw_length)) {
+        size_t tail_length = raw_length - BFS_FUSE_ESCAPE_PREFIX_LEN;
+        size_t copied = 0;
+        if (!copy_bytes(encoded, capacity, &copied, BFS_FUSE_LONG_NAME_PREFIX,
+                        BFS_FUSE_LONG_NAME_PREFIX_LEN) ||
+            !copy_bytes(encoded, capacity, &copied,
+                        raw + BFS_FUSE_ESCAPE_PREFIX_LEN, tail_length))
+            return BFS_ERR_OVERFLOW;
+        encoded[copied] = '\0';
+        return BFS_OK;
+    }
+
+    size_t encoded_length = BFS_FUSE_ESCAPE_PREFIX_LEN + (size_t)raw_length * 2u;
+    if (encoded_length > 255u) {
+        if (!position) return BFS_ERR_INVAL;
+        return encode_position_name(ctx, directory, generation, position, encoded, capacity);
+    }
+    return encode_hex_name(raw, raw_length, encoded, capacity);
 }
 
 static bool datestamp_is_zero(const bfs_inode_t *inode, bool create)
@@ -306,7 +579,7 @@ static bfs_err_t lookup_child(const bfs_fuse_ctx_t *ctx, fuse_ino_t parent,
     if (error != BFS_OK) return error;
     char raw[BFS_NAME_MAX];
     uint8_t length;
-    error = decode_name(name, raw, &length);
+    error = decode_name(ctx, (uint32_t)parent, name, raw, &length);
     if (error != BFS_OK) return error;
     return bfs_dir_lookup(ctx->dir_tree, (uint32_t)parent, raw, length, child_out, NULL);
 }
@@ -436,11 +709,10 @@ static void bfs_fuse_getattr(fuse_req_t request, fuse_ino_t inode, struct fuse_f
 typedef struct {
     bfs_fuse_ctx_t *ctx;
     fuse_ino_t directory;
+    bfs_fuse_dir_handle_t *handle;
     char *buffer;
     size_t capacity;
     size_t used;
-    uint64_t index;
-    uint64_t offset;
     bfs_err_t error;
     bool full;
 } readdir_ctx_t;
@@ -451,20 +723,36 @@ typedef struct {
     readdir_ctx_t state;
 } readdir_request_t;
 
+static bfs_fuse_dir_handle_t *find_directory_handle(const bfs_fuse_ctx_t *ctx,
+                                                     uint64_t file_handle)
+{
+    for (bfs_fuse_dir_handle_t *handle = ctx->directory_handles; handle;
+         handle = handle->next)
+        if ((uint64_t)(uintptr_t)handle == file_handle) return handle;
+    return NULL;
+}
+
 static bool readdir_scan(const char *name, uint8_t name_length, uint32_t inode,
-                         uint32_t entry_type, void *opaque)
+                         uint32_t entry_type, const bfs_dir_pos_t *position,
+                         void *opaque)
 {
     (void)entry_type;
     readdir_request_t *request = opaque;
     readdir_ctx_t *ctx = &request->state;
     char encoded[2u * BFS_NAME_MAX + BFS_FUSE_ESCAPE_PREFIX_LEN + 1u];
-    bfs_err_t error = encode_name(name, name_length, encoded);
+    bfs_err_t error = encode_name(ctx->ctx, (uint32_t)ctx->directory,
+                                  ctx->handle->generation, name, name_length,
+                                  position, encoded);
     if (error != BFS_OK) {
         ctx->error = error;
         return false;
     }
-    uint64_t entry_offset = ctx->index++;
-    if (entry_offset < ctx->offset) return true;
+    uint64_t cookie_value = ((uint64_t)position->hash << 16) | position->ordinal;
+    off_t cookie = (off_t)(cookie_value + 3u);
+    if (cookie < 3 || (uint64_t)cookie != cookie_value + 3u) {
+        ctx->error = BFS_ERR_OVERFLOW;
+        return false;
+    }
     bfs_inode_t node;
     struct stat st;
     error = read_inode(ctx->ctx, inode, &node);
@@ -473,31 +761,135 @@ static bool readdir_scan(const char *name, uint8_t name_length, uint32_t inode,
         ctx->error = error;
         return false;
     }
-    size_t needed = fuse_add_direntry(request->request, NULL, 0, encoded, &st,
-                                      (off_t)ctx->index);
+    size_t needed = fuse_add_direntry(request->request, NULL, 0, encoded, &st, cookie);
     if (needed > ctx->capacity - ctx->used) {
         ctx->full = true;
         return false;
     }
     fuse_add_direntry(request->request, ctx->buffer + ctx->used,
-                      ctx->capacity - ctx->used, encoded, &st,
-                      (off_t)ctx->index);
+                      ctx->capacity - ctx->used, encoded, &st, cookie);
     ctx->used += needed;
     return true;
+}
+
+static bool readdir_validate_request(fuse_req_t request, bfs_fuse_ctx_t *ctx,
+                                     fuse_ino_t inode, size_t size, off_t offset,
+                                     struct fuse_file_info *info,
+                                     bfs_fuse_dir_handle_t **handle_out)
+{
+    if (offset < 0 || size > BFS_FUSE_MAX_REPLY) {
+        fuse_reply_err(request, EOVERFLOW);
+        return false;
+    }
+    if ((uint64_t)offset > BFS_FUSE_MAX_COOKIE) {
+        fuse_reply_err(request, EINVAL);
+        return false;
+    }
+    bfs_fuse_dir_handle_t *handle = info ? find_directory_handle(ctx, info->fh) : NULL;
+    if (!handle || !inode_number_valid(inode) || handle->inode != inode) {
+        fuse_reply_err(request, EINVAL);
+        return false;
+    }
+    if (handle->generation_exhausted && offset != 0) {
+        fuse_reply_err(request, EINVAL);
+        return false;
+    }
+    if (offset == 0) {
+        handle->observed_generation = handle->generation;
+        handle->generation_observed = true;
+    } else if (!handle->generation_observed ||
+               handle->observed_generation != handle->generation) {
+        /* Namespace changes invalidate every position cookie for this open
+         * directory. The caller must restart at offset zero. */
+        fuse_reply_err(request, EINVAL);
+        return false;
+    }
+    *handle_out = handle;
+    return true;
+}
+
+static bfs_err_t readdir_read_directory(bfs_fuse_ctx_t *ctx, fuse_ino_t inode,
+                                        bfs_inode_t *directory)
+{
+    bfs_err_t error = read_inode(ctx, inode, directory);
+    if (error == BFS_OK && bfs_be32(directory->type) != BFS_INODE_DIR)
+        error = BFS_ERR_INVAL;
+    return error;
+}
+
+static void readdir_add_entry(readdir_request_t *scan, const char *name,
+                              uint32_t inode, off_t cookie,
+                              const bfs_inode_t *known_node)
+{
+    if (scan->state.error != BFS_OK || scan->state.full) return;
+    bfs_inode_t loaded_node;
+    const bfs_inode_t *node = known_node;
+    bfs_err_t error = BFS_OK;
+    if (!node) {
+        error = read_inode(scan->state.ctx, inode, &loaded_node);
+        node = &loaded_node;
+    }
+    struct stat st;
+    if (error == BFS_OK) error = inode_stat(scan->state.ctx, inode, node, &st);
+    if (error != BFS_OK) {
+        scan->state.error = error;
+        return;
+    }
+    size_t needed = fuse_add_direntry(scan->request, NULL, 0, name, &st, cookie);
+    if (needed > scan->state.capacity - scan->state.used) {
+        scan->state.full = true;
+        return;
+    }
+    fuse_add_direntry(scan->request, scan->state.buffer + scan->state.used,
+                      scan->state.capacity - scan->state.used, name, &st, cookie);
+    scan->state.used += needed;
+}
+
+static void readdir_add_special_entries(readdir_request_t *scan, fuse_ino_t inode,
+                                        off_t offset, const bfs_inode_t *directory)
+{
+    if (offset > 1) return;
+    uint32_t parent = BFS_ROOT_INO;
+    if (inode != BFS_ROOT_INO) {
+        bfs_err_t error = bfs_dir_parent_get(scan->state.ctx->dir_tree,
+                                             (uint32_t)inode, &parent);
+        if (error == BFS_ERR_NOTFOUND) error = BFS_ERR_CORRUPT;
+        if (error != BFS_OK) {
+            scan->state.error = error;
+            return;
+        }
+    }
+    if (offset == 0)
+        readdir_add_entry(scan, ".", (uint32_t)inode, 1, directory);
+    readdir_add_entry(scan, "..", parent, 2, NULL);
+}
+
+static bfs_err_t readdir_scan_from_offset(readdir_request_t *scan, fuse_ino_t inode,
+                                          off_t offset)
+{
+    bfs_dir_pos_t after;
+    const bfs_dir_pos_t *after_pointer = NULL;
+    if (offset >= 3) {
+        uint64_t position = (uint64_t)offset - 3u;
+        after.hash = (uint32_t)(position >> 16);
+        after.ordinal = (uint16_t)position;
+        after_pointer = &after;
+    }
+    /* A full buffer stops at the first unreported entry. Seek by the
+     * last returned key to avoid skipping the next entry or retaining
+     * leaf buffers on idle directory handles. */
+    return bfs_dir_scan_cursor_pos(scan->state.ctx->dir_tree, NULL, (uint32_t)inode,
+                                   after_pointer, readdir_scan, scan);
 }
 
 static void bfs_fuse_readdir(fuse_req_t request, fuse_ino_t inode, size_t size,
                              off_t offset, struct fuse_file_info *info)
 {
-    (void)info;
     bfs_fuse_ctx_t *ctx = fuse_req_userdata(request);
-    if (offset < 0 || size > BFS_FUSE_MAX_REPLY) {
-        fuse_reply_err(request, EOVERFLOW);
-        return;
-    }
+    bfs_fuse_dir_handle_t *handle;
+    if (!readdir_validate_request(request, ctx, inode, size, offset, info, &handle)) return;
     bfs_inode_t directory;
-    bfs_err_t error = read_inode(ctx, inode, &directory);
-    if (error == BFS_OK && bfs_be32(directory.type) != BFS_INODE_DIR) error = BFS_ERR_INVAL;
+    bfs_err_t error = readdir_read_directory(ctx, inode, &directory);
     if (error != BFS_OK) {
         fuse_reply_err(request, error == BFS_ERR_INVAL ? ENOTDIR : fuse_error(error));
         return;
@@ -509,45 +901,11 @@ static void bfs_fuse_readdir(fuse_req_t request, fuse_ino_t inode, size_t size,
     }
     readdir_request_t scan = {
         .request = request,
-        /* Offsets 0 and 1 belong to . and ..; scanned entries begin at 2. */
-        .state = { ctx, inode, buffer, size, 0, 0, (uint64_t)offset, BFS_OK, false },
+        .state = { ctx, inode, handle, buffer, size, 0, BFS_OK, false },
     };
-    uint32_t parent = BFS_ROOT_INO;
-    if (inode != BFS_ROOT_INO) {
-        error = bfs_dir_parent_get(ctx->dir_tree, (uint32_t)inode, &parent);
-        if (error == BFS_ERR_NOTFOUND) error = BFS_ERR_CORRUPT;
-        if (error != BFS_OK) scan.state.error = error;
-    }
-    if (scan.state.error == BFS_OK && scan.state.index++ >= scan.state.offset) {
-        struct stat st;
-        error = inode_stat(ctx, inode, &directory, &st);
-        size_t needed = error == BFS_OK ? fuse_add_direntry(request, NULL, 0, ".", &st, 1) : 0;
-        if (error != BFS_OK) scan.state.error = error;
-        else if (needed > scan.state.capacity - scan.state.used) scan.state.full = true;
-        else {
-            fuse_add_direntry(request, scan.state.buffer + scan.state.used,
-                              scan.state.capacity - scan.state.used, ".", &st, 1);
-            scan.state.used += needed;
-        }
-    }
-    if (scan.state.error == BFS_OK && !scan.state.full && scan.state.index++ >= scan.state.offset) {
-        bfs_inode_t parent_node;
-        struct stat st;
-        error = read_inode(ctx, parent, &parent_node);
-        if (error == BFS_OK) error = inode_stat(ctx, parent, &parent_node, &st);
-        size_t needed = error == BFS_OK ? fuse_add_direntry(request, NULL, 0, "..", &st, 2) : 0;
-        if (error != BFS_OK) scan.state.error = error;
-        else if (needed > scan.state.capacity - scan.state.used) scan.state.full = true;
-        else {
-            fuse_add_direntry(request, scan.state.buffer + scan.state.used,
-                              scan.state.capacity - scan.state.used, "..", &st, 2);
-            scan.state.used += needed;
-        }
-    }
+    readdir_add_special_entries(&scan, inode, offset, &directory);
     if (scan.state.error == BFS_OK && !scan.state.full)
-        error = bfs_dir_scan(ctx->dir_tree, (uint32_t)inode, readdir_scan, &scan);
-    else
-        error = scan.state.error;
+        error = readdir_scan_from_offset(&scan, inode, offset);
     if (scan.state.error != BFS_OK) error = scan.state.error;
     if (error != BFS_OK && !scan.state.full) {
         free(buffer);
@@ -621,6 +979,10 @@ static void bfs_fuse_open(fuse_req_t request, fuse_ino_t inode, struct fuse_file
 static void bfs_fuse_opendir(fuse_req_t request, fuse_ino_t inode, struct fuse_file_info *info)
 {
     bfs_fuse_ctx_t *ctx = fuse_req_userdata(request);
+    if (!info || !inode_number_valid(inode)) {
+        fuse_reply_err(request, EINVAL);
+        return;
+    }
     bfs_inode_t node;
     bfs_err_t error = read_inode(ctx, inode, &node);
     if (error == BFS_OK && bfs_be32(node.type) != BFS_INODE_DIR) error = BFS_ERR_INVAL;
@@ -628,7 +990,20 @@ static void bfs_fuse_opendir(fuse_req_t request, fuse_ino_t inode, struct fuse_f
         fuse_reply_err(request, error == BFS_ERR_INVAL ? ENOTDIR : fuse_error(error));
         return;
     }
-    info->fh = 0;
+    bfs_fuse_dir_handle_t *handle = calloc(1, sizeof(*handle));
+    if (!handle) {
+        fuse_reply_err(request, ENOMEM);
+        return;
+    }
+    handle->inode = (uint32_t)inode;
+    bfs_fuse_dir_version_t *version = find_directory_version(ctx, handle->inode);
+    if (version) {
+        handle->generation = version->generation;
+        handle->generation_exhausted = version->exhausted;
+    }
+    handle->next = ctx->directory_handles;
+    ctx->directory_handles = handle;
+    info->fh = (uint64_t)(uintptr_t)handle;
     info->keep_cache = 0;
     fuse_reply_open(request, info);
 }
@@ -1084,10 +1459,11 @@ static void bfs_fuse_create(fuse_req_t request, fuse_ino_t parent, const char *n
     }
     char raw[BFS_NAME_MAX];
     uint8_t length;
-    error = decode_name(name, raw, &length);
+    error = decode_name(ctx, (uint32_t)parent, name, raw, &length);
     uint32_t inode;
     if (error == BFS_OK)
         error = bfs_fs_create_file(&ctx->fs, (uint32_t)parent, raw, length, &inode);
+    if (error == BFS_OK) note_directory_mutation(ctx, (uint32_t)parent);
     if (error == BFS_OK) error = open_file_handle(ctx, inode, info);
     struct fuse_entry_param entry;
     if (error == BFS_OK) error = make_entry(ctx, inode, &entry);
@@ -1128,7 +1504,7 @@ static void bfs_fuse_mkdir(fuse_req_t request, fuse_ino_t parent, const char *na
     }
     char raw[BFS_NAME_MAX];
     uint8_t length;
-    error = decode_name(name, raw, &length);
+    error = decode_name(ctx, (uint32_t)parent, name, raw, &length);
     uint32_t inode;
     if (error == BFS_OK)
         error = bfs_fs_mkdir(&ctx->fs, (uint32_t)parent, raw, length, &inode);
@@ -1136,6 +1512,7 @@ static void bfs_fuse_mkdir(fuse_req_t request, fuse_ino_t parent, const char *na
         fuse_reply_err(request, fuse_error(error));
         return;
     }
+    note_directory_mutation(ctx, (uint32_t)parent);
     reply_entry(request, ctx, inode);
 }
 
@@ -1168,7 +1545,7 @@ static void bfs_fuse_mknod(fuse_req_t request, fuse_ino_t parent, const char *na
     }
     char raw[BFS_NAME_MAX];
     uint8_t length;
-    error = decode_name(name, raw, &length);
+    error = decode_name(ctx, (uint32_t)parent, name, raw, &length);
     uint32_t inode;
     if (error == BFS_OK)
         error = bfs_fs_create_file(&ctx->fs, (uint32_t)parent, raw, length, &inode);
@@ -1176,6 +1553,7 @@ static void bfs_fuse_mknod(fuse_req_t request, fuse_ino_t parent, const char *na
         fuse_reply_err(request, fuse_error(error));
         return;
     }
+    note_directory_mutation(ctx, (uint32_t)parent);
     reply_entry(request, ctx, inode);
 }
 
@@ -1202,7 +1580,7 @@ static void bfs_fuse_unlink(fuse_req_t request, fuse_ino_t parent, const char *n
     }
     char raw[BFS_NAME_MAX];
     uint8_t length;
-    error = decode_name(name, raw, &length);
+    error = decode_name(ctx, (uint32_t)parent, name, raw, &length);
     uint32_t inode = 0, type = 0, orphan = 0;
     if (error == BFS_OK)
         error = bfs_dir_lookup(ctx->dir_tree, (uint32_t)parent, raw, length, &inode, &type);
@@ -1215,6 +1593,7 @@ static void bfs_fuse_unlink(fuse_req_t request, fuse_ino_t parent, const char *n
         error = preserve
             ? bfs_fs_unlink_open_file(&ctx->fs, (uint32_t)parent, raw, length, &orphan)
             : bfs_fs_delete_file(&ctx->fs, (uint32_t)parent, raw, length);
+        if (error == BFS_OK) note_directory_mutation(ctx, (uint32_t)parent);
     }
     if (error == BFS_OK && orphan != 0) error = mark_open_inode_unlinked(ctx, orphan);
     fuse_reply_err(request, fuse_error(error));
@@ -1243,7 +1622,7 @@ static void bfs_fuse_rmdir(fuse_req_t request, fuse_ino_t parent, const char *na
     }
     char raw[BFS_NAME_MAX];
     uint8_t length;
-    error = decode_name(name, raw, &length);
+    error = decode_name(ctx, (uint32_t)parent, name, raw, &length);
     uint32_t type = 0;
     if (error == BFS_OK)
         error = bfs_dir_lookup(ctx->dir_tree, (uint32_t)parent, raw, length, NULL, &type);
@@ -1253,7 +1632,21 @@ static void bfs_fuse_rmdir(fuse_req_t request, fuse_ino_t parent, const char *na
     }
     if (error == BFS_OK)
         error = bfs_fs_rmdir(&ctx->fs, (uint32_t)parent, raw, length);
+    if (error == BFS_OK) note_directory_mutation(ctx, (uint32_t)parent);
     fuse_reply_err(request, fuse_error(error));
+}
+
+static int validate_rename(bfs_fuse_ctx_t *ctx, fuse_ino_t parent, const char *name,
+                           fuse_ino_t new_parent, const char *new_name, unsigned int flags)
+{
+    if (!inode_number_valid(parent) || !inode_number_valid(new_parent)) return EOVERFLOW;
+    if (flags != 0) return EOPNOTSUPP;
+    int name_error = fuse_name_error(name);
+    if (!name_error) name_error = fuse_name_error(new_name);
+    if (name_error) return name_error;
+    bfs_err_t error = require_directory(ctx, parent);
+    if (error == BFS_OK && new_parent != parent) error = require_directory(ctx, new_parent);
+    return error == BFS_OK ? 0 : fuse_directory_error(error);
 }
 
 static void bfs_fuse_rename(fuse_req_t request, fuse_ino_t parent, const char *name,
@@ -1264,30 +1657,16 @@ static void bfs_fuse_rename(fuse_req_t request, fuse_ino_t parent, const char *n
         bfs_fuse_readonly(request);
         return;
     }
-    if (!inode_number_valid(parent) || !inode_number_valid(new_parent)) {
-        fuse_reply_err(request, EOVERFLOW);
-        return;
-    }
-    if (flags != 0) {
-        fuse_reply_err(request, EOPNOTSUPP);
-        return;
-    }
-    int name_error = fuse_name_error(name);
-    if (name_error == 0) name_error = fuse_name_error(new_name);
-    if (name_error != 0) {
-        fuse_reply_err(request, name_error);
-        return;
-    }
-    bfs_err_t error = require_directory(ctx, parent);
-    if (error == BFS_OK) error = require_directory(ctx, new_parent);
-    if (error != BFS_OK) {
-        fuse_reply_err(request, fuse_directory_error(error));
+    int invalid = validate_rename(ctx, parent, name, new_parent, new_name, flags);
+    if (invalid) {
+        fuse_reply_err(request, invalid);
         return;
     }
     char old_raw[BFS_NAME_MAX], new_raw[BFS_NAME_MAX];
     uint8_t old_length, new_length;
-    error = decode_name(name, old_raw, &old_length);
-    if (error == BFS_OK) error = decode_name(new_name, new_raw, &new_length);
+    bfs_err_t error = decode_name(ctx, (uint32_t)parent, name, old_raw, &old_length);
+    if (error == BFS_OK)
+        error = decode_name(ctx, (uint32_t)new_parent, new_name, new_raw, &new_length);
     uint32_t source_type = 0, replaced = 0, replaced_type = 0, orphan = 0;
     if (error == BFS_OK)
         error = bfs_dir_lookup(ctx->dir_tree, (uint32_t)parent,
@@ -1312,6 +1691,10 @@ static void bfs_fuse_rename(fuse_req_t request, fuse_ino_t parent, const char *n
         error = bfs_fs_rename_replace(&ctx->fs, (uint32_t)parent, old_raw, old_length,
                                       (uint32_t)new_parent, new_raw, new_length,
                                       &options);
+    if (error == BFS_OK) {
+        note_directory_mutation(ctx, (uint32_t)parent);
+        if (new_parent != parent) note_directory_mutation(ctx, (uint32_t)new_parent);
+    }
     if (error == BFS_OK && orphan != 0) error = mark_open_inode_unlinked(ctx, orphan);
     fuse_reply_err(request, fuse_error(error));
 }
@@ -1340,7 +1723,7 @@ static void bfs_fuse_link(fuse_req_t request, fuse_ino_t inode, fuse_ino_t new_p
     }
     char raw[BFS_NAME_MAX];
     uint8_t length;
-    error = decode_name(new_name, raw, &length);
+    error = decode_name(ctx, (uint32_t)new_parent, new_name, raw, &length);
     if (error == BFS_OK)
         error = bfs_fs_make_hardlink(&ctx->fs, (uint32_t)new_parent, raw, length,
                                      (uint32_t)inode);
@@ -1348,6 +1731,7 @@ static void bfs_fuse_link(fuse_req_t request, fuse_ino_t inode, fuse_ino_t new_p
         fuse_reply_err(request, fuse_error(error));
         return;
     }
+    note_directory_mutation(ctx, (uint32_t)new_parent);
     reply_entry(request, ctx, (uint32_t)inode);
 }
 
@@ -1375,12 +1759,13 @@ static void bfs_fuse_symlink(fuse_req_t request, const char *link, fuse_ino_t pa
     }
     char raw[BFS_NAME_MAX];
     uint8_t name_length;
-    error = decode_name(name, raw, &name_length);
+    error = decode_name(ctx, (uint32_t)parent, name, raw, &name_length);
     size_t path_length = strnlen(link, UINT16_MAX + 1u);
     if (error == BFS_OK && (path_length == 0 || path_length > UINT16_MAX)) error = BFS_ERR_OVERFLOW;
     if (error == BFS_OK)
         error = bfs_fs_make_softlink(&ctx->fs, (uint32_t)parent, raw, name_length,
                                      link, (uint16_t)path_length);
+    if (error == BFS_OK) note_directory_mutation(ctx, (uint32_t)parent);
     uint32_t inode;
     if (error == BFS_OK)
         error = bfs_dir_lookup(ctx->dir_tree, (uint32_t)parent, raw, name_length,
@@ -1445,7 +1830,21 @@ static void bfs_fuse_releasedir(fuse_req_t request, fuse_ino_t inode,
                                 struct fuse_file_info *info)
 {
     (void)inode;
-    if (info) info->fh = 0;
+    bfs_fuse_ctx_t *ctx = fuse_req_userdata(request);
+    bfs_fuse_dir_handle_t *handle = info ? find_directory_handle(ctx, info->fh) : NULL;
+    if (!handle) {
+        fuse_reply_err(request, EINVAL);
+        return;
+    }
+    bfs_fuse_dir_handle_t **current = &ctx->directory_handles;
+    while (*current && *current != handle) current = &(*current)->next;
+    if (!*current) {
+        fuse_reply_err(request, EINVAL);
+        return;
+    }
+    *current = handle->next;
+    free(handle);
+    info->fh = 0;
     fuse_reply_err(request, 0);
 }
 
@@ -1518,6 +1917,68 @@ static void usage(const char *program)
             program);
 }
 
+typedef struct {
+    const char *image;
+    const char *mountpoint;
+    uint64_t byte_offset;
+    uint64_t byte_length;
+    snapshot_selector_t snapshot;
+    bool read_write;
+    bool long_names;
+} bfs_fuse_mount_options_t;
+
+static bool parse_mount_options(int argc, char **argv,
+                                bfs_fuse_mount_options_t *options)
+{
+    if (!argv || !options || argc < 4) {
+        if (argv) usage(argv[0]);
+        return false;
+    }
+    memset(options, 0, sizeof(*options));
+    options->image = argv[2];
+    options->mountpoint = argv[3];
+    for (int index = 4; index < argc; index++) {
+        const char *arg = argv[index];
+        if (strcmp(arg, "--read-write") == 0) {
+            options->read_write = true;
+        } else if (strcmp(arg, "--long-names") == 0) {
+            options->long_names = true;
+        } else if ((strcmp(arg, "--offset") == 0 || strcmp(arg, "--length") == 0 ||
+                    strcmp(arg, "--snapshot") == 0 ||
+                    strcmp(arg, "--snapshot-id") == 0) && index + 1 < argc) {
+            const char *value = argv[++index];
+            if (strcmp(arg, "--offset") == 0) {
+                if (!parse_u64(value, &options->byte_offset)) goto invalid;
+            } else if (strcmp(arg, "--length") == 0) {
+                if (!parse_u64(value, &options->byte_length)) goto invalid;
+            } else if (strcmp(arg, "--snapshot") == 0) {
+                if (options->snapshot.by_id || options->snapshot.name || !*value ||
+                    strnlen(value, BFS_SNAPSHOT_NAME_MAX) >= BFS_SNAPSHOT_NAME_MAX)
+                    goto invalid;
+                options->snapshot.name = value;
+            } else {
+                uint64_t id;
+                if (options->snapshot.name || options->snapshot.by_id ||
+                    !parse_u64(value, &id) || id == 0 || id > UINT32_MAX)
+                    goto invalid;
+                options->snapshot.by_id = true;
+                options->snapshot.id = (uint32_t)id;
+            }
+        } else {
+            goto invalid;
+        }
+    }
+    if (options->read_write && (options->snapshot.name || options->snapshot.by_id)) {
+        fprintf(stderr, "bfs mount: snapshots are always read-only\n");
+        return false;
+    }
+    return true;
+
+invalid:
+    usage(argv[0]);
+    return false;
+}
+
 static bfs_err_t free_open_handles(bfs_fuse_ctx_t *ctx)
 {
     bfs_err_t result = BFS_OK;
@@ -1528,157 +1989,150 @@ static bfs_err_t free_open_handles(bfs_fuse_ctx_t *ctx)
     return result;
 }
 
-int bfs_fuse_mount_main(int argc, char **argv)
+static void free_open_directory_handles(bfs_fuse_ctx_t *ctx)
 {
-    const char *image;
-    const char *mountpoint;
-    uint64_t offset = 0, length = 0;
-    snapshot_selector_t selector = {0};
-    bool read_write = false;
-    bool long_names = false;
-    if (argc < 4) {
-        usage(argv[0]);
-        return 2;
+    while (ctx->directory_handles) {
+        bfs_fuse_dir_handle_t *handle = ctx->directory_handles;
+        ctx->directory_handles = handle->next;
+        free(handle);
     }
-    image = argv[2];
-    mountpoint = argv[3];
-    for (int index = 4; index < argc; index++) {
-        const char *arg = argv[index];
-        if (strcmp(arg, "--read-write") == 0) {
-            read_write = true;
-        } else if (strcmp(arg, "--long-names") == 0) {
-            long_names = true;
-        } else if ((strcmp(arg, "--offset") == 0 || strcmp(arg, "--length") == 0 ||
-             strcmp(arg, "--snapshot") == 0 ||
-             strcmp(arg, "--snapshot-id") == 0) && ++index < argc) {
-            const char *value = argv[index];
-            if (strcmp(arg, "--offset") == 0 && !parse_u64(value, &offset)) {
-                usage(argv[0]); return 2;
-            } else if (strcmp(arg, "--length") == 0 && !parse_u64(value, &length)) {
-                usage(argv[0]); return 2;
-            } else if (strcmp(arg, "--snapshot") == 0) {
-                if (selector.by_id || selector.name || !*value ||
-                    strnlen(value, BFS_SNAPSHOT_NAME_MAX) >= BFS_SNAPSHOT_NAME_MAX) {
-                    usage(argv[0]); return 2;
-                }
-                selector.name = value;
-            } else if (strcmp(arg, "--snapshot-id") == 0) {
-                uint64_t id;
-                if (selector.name || selector.by_id || !parse_u64(value, &id) || id == 0 || id > UINT32_MAX) {
-                    usage(argv[0]); return 2;
-                }
-                selector.by_id = true;
-                selector.id = (uint32_t)id;
-            }
-        } else {
-            usage(argv[0]);
-            return 2;
-        }
-    }
-    if (read_write && (selector.name || selector.by_id)) {
-        fprintf(stderr, "bfs mount: snapshots are always read-only\n");
-        return 2;
-    }
+}
 
-    bfs_fuse_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.read_only = !read_write;
-    bfs_posix_bio_options_t options = {
-        .byte_offset = offset,
-        .byte_length = length,
+static void free_directory_versions(bfs_fuse_ctx_t *ctx)
+{
+    while (ctx->directory_versions) {
+        bfs_fuse_dir_version_t *version = ctx->directory_versions;
+        ctx->directory_versions = version->next;
+        free(version);
+    }
+}
+
+static bfs_err_t select_snapshot(bfs_fuse_ctx_t *ctx, snapshot_selector_t *selector)
+{
+    if (!selector->name && !selector->by_id) return BFS_OK;
+    bfs_err_t error = bfs_snapshot_list(&ctx->fs, select_snapshot_cb, selector);
+    if (error == BFS_OK && !selector->found) error = BFS_ERR_NOTFOUND;
+    if (error == BFS_OK)
+        error = bfs_snapshot_open(&selector->record, ctx->bio,
+                                  bfs_freespace_allocator(&ctx->fs.freespace),
+                                  &ctx->snapshot_dir, &ctx->snapshot_inode);
+    if (error != BFS_OK) return error;
+
+    ctx->dir_tree = &ctx->snapshot_dir;
+    ctx->inode_tree = &ctx->snapshot_inode;
+    bfs_inode_t root;
+    error = bfs_inode_read(ctx->inode_tree, BFS_ROOT_INO, &root);
+    if (error == BFS_OK && bfs_be32(root.type) != BFS_INODE_DIR) error = BFS_ERR_CORRUPT;
+    uint32_t root_inode = 0, root_type = 0;
+    if (error == BFS_OK)
+        error = bfs_dir_lookup(ctx->dir_tree, 0, "/", 1, &root_inode, &root_type);
+    if (error == BFS_OK && (root_inode != BFS_ROOT_INO || root_type != BFS_INODE_DIR))
+        error = BFS_ERR_CORRUPT;
+    return error;
+}
+
+static bfs_err_t open_mount_context(bfs_fuse_ctx_t *ctx,
+                                    bfs_fuse_mount_options_t *mount_options)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->read_only = !mount_options->read_write;
+    bfs_posix_bio_options_t bio_options = {
+        .byte_offset = mount_options->byte_offset,
+        .byte_length = mount_options->byte_length,
         .block_size = BFS_MIN_BLOCK_SIZE,
-        .writable = read_write,
+        .writable = mount_options->read_write,
         .lock = true,
     };
-    ctx.bio = bfs_posix_bio_open(image, &options);
-    if (!ctx.bio) {
-        perror("bfs mount: cannot open image");
-        return 1;
-    }
-    uint64_t selected_offset, selected_length;
-    bfs_superblock_t superblock;
-    bfs_err_t error = bfs_posix_bio_get_range(ctx.bio, &selected_offset, &selected_length);
-    if (error == BFS_OK) error = bfs_sb_probe(ctx.bio, selected_length, &superblock);
+    ctx->bio = bfs_posix_bio_open(mount_options->image, &bio_options);
+    if (!ctx->bio) return BFS_ERR_IO;
+
+    uint64_t selected_offset = 0, selected_length = 0;
+    bfs_superblock_t superblock = {0};
+    bfs_err_t error = bfs_posix_bio_get_range(ctx->bio, &selected_offset, &selected_length);
+    if (error == BFS_OK) error = bfs_sb_probe(ctx->bio, selected_length, &superblock);
     if (error == BFS_OK)
-        error = read_write ? bfs_fs_mount(&ctx.fs, ctx.bio) : bfs_fs_mount_readonly(&ctx.fs, ctx.bio);
+        error = mount_options->read_write ? bfs_fs_mount(&ctx->fs, ctx->bio)
+                                          : bfs_fs_mount_readonly(&ctx->fs, ctx->bio);
     if (error != BFS_OK) {
         char diagnostic[BFS_FORMAT_ERROR_MAX] = {0};
         if (error == BFS_ERR_UNSUPPORTED)
             bfs_sb_describe_unsupported(&superblock, diagnostic);
-        fprintf(stderr, "bfs mount: cannot mount %s: %s%sBFS error %d\n", image,
+        fprintf(stderr, "bfs mount: cannot mount %s: %s%sBFS error %d\n",
+                mount_options->image,
                 diagnostic, diagnostic[0] ? "; " : "", error);
-        bfs_bio_close(ctx.bio);
-        return 1;
+        return error;
     }
     /* New names longer than an AmigaDOS FileInfoBlock holds are refused
      * unless --long-names allows the format's full 255 bytes. */
-    error = bfs_fs_set_name_limit(&ctx.fs, long_names ? BFS_NAME_MAX : BFS_SHORT_NAME_MAX);
+    error = bfs_fs_set_name_limit(&ctx->fs,
+                                  mount_options->long_names ? BFS_NAME_MAX : BFS_SHORT_NAME_MAX);
     if (error != BFS_OK) {
         fprintf(stderr, "bfs mount: cannot set the name limit: BFS error %d\n", error);
-        bfs_fs_unmount(&ctx.fs);
-        bfs_bio_close(ctx.bio);
-        return 1;
+        return error;
     }
-    ctx.dir_tree = &ctx.fs.dir_tree;
-    ctx.inode_tree = &ctx.fs.inode_tree;
-    if (selector.name || selector.by_id) {
-        error = bfs_snapshot_list(&ctx.fs, select_snapshot_cb, &selector);
-        if (error == BFS_OK && !selector.found) error = BFS_ERR_NOTFOUND;
-        if (error == BFS_OK)
-            error = bfs_snapshot_open(&selector.record, ctx.bio,
-                                      bfs_freespace_allocator(&ctx.fs.freespace),
-                                      &ctx.snapshot_dir, &ctx.snapshot_inode);
-        if (error == BFS_OK) {
-            ctx.dir_tree = &ctx.snapshot_dir;
-            ctx.inode_tree = &ctx.snapshot_inode;
-            bfs_inode_t root;
-            error = bfs_inode_read(ctx.inode_tree, BFS_ROOT_INO, &root);
-            if (error == BFS_OK && bfs_be32(root.type) != BFS_INODE_DIR) error = BFS_ERR_CORRUPT;
-            uint32_t root_inode = 0, root_type = 0;
-            if (error == BFS_OK)
-                error = bfs_dir_lookup(ctx.dir_tree, 0, "/", 1, &root_inode, &root_type);
-            if (error == BFS_OK &&
-                (root_inode != BFS_ROOT_INO || root_type != BFS_INODE_DIR))
-                error = BFS_ERR_CORRUPT;
-        }
-        if (error != BFS_OK) {
-            fprintf(stderr, "bfs mount: snapshot selection failed: BFS error %d\n", error);
-            bfs_fs_unmount(&ctx.fs);
-            bfs_bio_close(ctx.bio);
-            return 1;
-        }
+    ctx->dir_tree = &ctx->fs.dir_tree;
+    ctx->inode_tree = &ctx->fs.inode_tree;
+    error = select_snapshot(ctx, &mount_options->snapshot);
+    if (error != BFS_OK) {
+        fprintf(stderr, "bfs mount: snapshot selection failed: BFS error %d\n", error);
+        return error;
     }
+    return BFS_OK;
+}
 
-    char *fuse_argv[] = { argv[0], "-o",
-        read_write ? "default_permissions,nodev,nosuid" : "ro,default_permissions,nodev,nosuid", NULL };
+static int run_fuse_session(bfs_fuse_ctx_t *ctx, const char *program,
+                            const char *mountpoint)
+{
+    char *fuse_argv[] = { (char *)program, "-o",
+        ctx->read_only ? "ro,default_permissions,nodev,nosuid"
+                       : "default_permissions,nodev,nosuid", NULL };
     struct fuse_args arguments = FUSE_ARGS_INIT(3, fuse_argv);
     struct fuse_session *session = fuse_session_new(&arguments, &bfs_fuse_operations,
-                                                    sizeof(bfs_fuse_operations), &ctx);
+                                                    sizeof(bfs_fuse_operations), ctx);
     fuse_opt_free_args(&arguments);
     if (!session) {
         fprintf(stderr, "bfs mount: cannot initialize libfuse\n");
-        bfs_fs_unmount(&ctx.fs);
-        bfs_bio_close(ctx.bio);
         return 1;
     }
     if (fuse_session_mount(session, mountpoint) != 0) {
         fprintf(stderr, "bfs mount: cannot mount %s\n", mountpoint);
         fuse_session_destroy(session);
-        bfs_fs_unmount(&ctx.fs);
-        bfs_bio_close(ctx.bio);
         return 1;
     }
     int result = fuse_session_loop(session);
     fuse_session_unmount(session);
     fuse_session_destroy(session);
-    if (free_open_handles(&ctx) != BFS_OK) result = 1;
+    return result == 0 ? 0 : 1;
+}
+
+static int close_mount_context(bfs_fuse_ctx_t *ctx, int result)
+{
+    if (free_open_handles(ctx) != BFS_OK) result = 1;
+    free_open_directory_handles(ctx);
     bfs_posix_bio_stats_t stats;
-    if (bfs_posix_bio_get_stats(ctx.bio, &stats) != BFS_OK ||
-        (ctx.read_only && (stats.write_calls != 0 || stats.sync_calls != 0))) {
+    if (ctx->bio &&
+        (bfs_posix_bio_get_stats(ctx->bio, &stats) != BFS_OK ||
+         (ctx->read_only && (stats.write_calls != 0 || stats.sync_calls != 0)))) {
         fprintf(stderr, "bfs mount: read-only transport observed a write or sync\n");
         result = 1;
     }
-    if (bfs_fs_unmount(&ctx.fs) != BFS_OK) result = 1;
-    bfs_bio_close(ctx.bio);
+    if (ctx->fs.mounted && bfs_fs_unmount(&ctx->fs) != BFS_OK) result = 1;
+    if (ctx->bio) bfs_bio_close(ctx->bio);
+    free_directory_versions(ctx);
     return result == 0 ? 0 : 1;
+}
+
+int bfs_fuse_mount_main(int argc, char **argv)
+{
+    bfs_fuse_mount_options_t options;
+    if (!parse_mount_options(argc, argv, &options)) return 2;
+
+    bfs_fuse_ctx_t ctx;
+    bfs_err_t error = open_mount_context(&ctx, &options);
+    if (error != BFS_OK) {
+        if (!ctx.bio) perror("bfs mount: cannot open image");
+        return close_mount_context(&ctx, 1);
+    }
+    int result = run_fuse_session(&ctx, argv[0], options.mountpoint);
+    return close_mount_context(&ctx, result);
 }

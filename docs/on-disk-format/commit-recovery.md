@@ -17,19 +17,21 @@ tree roots, and retains older nodes until publication. A normal commit:
    allocator-reserve blocks to the free-space tree.
 3. Copies current directory, inode, free-space, refcount, snapshot, and inode
    allocation state into the working superblock.
-4. Writes and syncs the older superblock slot with that working state.
+4. Writes all deferred blocks and synchronizes the device, then writes and
+   synchronizes the older superblock slot with that working state.
 5. Reclaims deferred old blocks into the free-space tree, using refcounts if
    snapshots are active, and publishes the updated free-space root in later
-   superblock commits.
-6. Requests a final device sync.
+   superblock commits. Each publication repeats both barriers in step 4.
+   The final superblock sync completes the commit. The sealed single-leaf
+   path includes the freed blocks in its first publication instead.
 
 `txn_id` consequently identifies a published metadata state, not a count of
 user-visible operations. A single user operation may make intermediate commits
 to keep the deferred-free queue bounded.
 
 File data is written before the inode/extent metadata that makes a new block
-reachable. With ordered data enabled, the pre-publication barrier requests that
-data reach stable storage first. The guarantee depends on the block backend
+reachable. Every publication waits for the graph to reach stable storage.
+Ordered mode also requests an earlier sync before allocator settlement. The guarantee depends on the block backend
 implementing `sync` as a real ordering and durability barrier.
 
 ## Permitted power-loss outcomes
@@ -55,7 +57,10 @@ deferred-free queue itself is never written as a recovery journal.
 
 Snapshot creation first commits a clean live state, records the captured
 directory and inode roots, increments graph references, inserts the snapshot
-record, and commits it. Deletion first validates the graph, then converts the
+record, and commits it. No intermediate commit is allowed while taking
+references. On failure, reload the latest committed roots. A failed
+publication may already have reached the device. Deletion first validates
+the graph, then converts the
 record name to `.deleting_<id>` and sets its cursor to zero in a committed
 transaction. Each subsequent committed unit advances the cursor only after the
 corresponding inode's references have been reclaimed. The final unit removes

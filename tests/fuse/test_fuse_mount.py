@@ -118,7 +118,7 @@ def mounted_manifest(root):
     return sorted(entries, key=lambda item: item["path"])
 
 
-def small_buffer_dirent_names(directory):
+def small_buffer_dirent_names(directory, buffer_size=128):
     syscall_number = {
         "aarch64": 61,
         "amd64": 217,
@@ -127,32 +127,39 @@ def small_buffer_dirent_names(directory):
     }.get(platform.machine().lower())
     require(syscall_number is not None, "unsupported Linux architecture for getdents64 qualification")
     descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    names = set()
+    libc = ctypes.CDLL(None, use_errno=True)
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        last_next_offset = -1
-        for _ in range(128):
-            buffer = ctypes.create_string_buffer(128)
-            count = libc.syscall(syscall_number, descriptor, buffer, len(buffer))
-            if count < 0:
-                error = ctypes.get_errno()
-                raise OSError(error, os.strerror(error))
-            if count == 0:
-                return names
-            offset = 0
-            while offset < count:
-                record_length = int.from_bytes(buffer.raw[offset + 16:offset + 18], "little")
-                require(record_length >= 20 and offset + record_length <= count,
-                        "invalid getdents64 record")
-                next_offset = int.from_bytes(buffer.raw[offset + 8:offset + 16], "little")
-                require(next_offset > last_next_offset,
-                        f"directory stream did not advance: {next_offset} after {last_next_offset}")
-                last_next_offset = next_offset
-                name = buffer.raw[offset + 19:offset + record_length].split(b"\0", 1)[0]
-                if name not in (b".", b".."):
-                    names.add(os.fsdecode(name))
-                offset += record_length
-        raise RuntimeError("directory stream did not terminate within 128 getdents64 calls")
+        def read_pass():
+            names = set()
+            last_next_offset = -1
+            for _ in range(128):
+                buffer = ctypes.create_string_buffer(buffer_size)
+                count = libc.syscall(syscall_number, descriptor, buffer, len(buffer))
+                if count < 0:
+                    error = ctypes.get_errno()
+                    raise OSError(error, os.strerror(error))
+                if count == 0:
+                    return names
+                offset = 0
+                while offset < count:
+                    record_length = int.from_bytes(buffer.raw[offset + 16:offset + 18], "little")
+                    require(record_length >= 20 and offset + record_length <= count,
+                            "invalid getdents64 record")
+                    next_offset = int.from_bytes(buffer.raw[offset + 8:offset + 16], "little")
+                    require(next_offset > last_next_offset,
+                            f"directory stream did not advance: {next_offset} after {last_next_offset}")
+                    last_next_offset = next_offset
+                    name = buffer.raw[offset + 19:offset + record_length].split(b"\0", 1)[0]
+                    if name not in (b".", b".."):
+                        names.add(os.fsdecode(name))
+                    offset += record_length
+            raise RuntimeError("directory stream did not terminate within 128 getdents64 calls")
+
+        names = read_pass()
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        rewound_names = read_pass()
+        require(rewound_names == names, "rewound directory stream differs")
+        return names
     finally:
         os.close(descriptor)
 
@@ -499,6 +506,63 @@ def exercise_name_and_metadata_boundaries(work):
     expect_errno(errno.ENAMETOOLONG, lambda: (work / ("x" * 256)).write_bytes(b"invalid"))
 
 
+def exercise_compact_escaped_names(escaped):
+    escaped_names = (
+        escape_component("@bfs-hex-" + "p" * 114),
+        "@bfs-h:" + "q" * 115,
+        "@bfs-h:" + "A" * 246,
+    )
+    for index, name in enumerate(escaped_names):
+        path = escaped / name
+        path.write_bytes(f"escaped-{index}".encode("ascii"))
+        require(path.read_bytes() == f"escaped-{index}".encode("ascii"),
+                f"compact escaped name {index} did not reopen")
+    visible = set(os.listdir(escaped))
+    require(visible == set(escaped_names),
+            f"long escaped names were not listed reversibly: {sorted(visible)}")
+    require(small_buffer_dirent_names(escaped, 320) == visible,
+            "paged directory read lost a long escaped name")
+    return escaped_names
+
+
+def exercise_compact_escaped_directory(escaped):
+    compact_directory = "@bfs-h:" + "d" * 115
+    os.mkdir(escaped / compact_directory)
+    require(compact_directory in os.listdir(escaped),
+            "long escaped directory was not listed reversibly")
+    os.rmdir(escaped / compact_directory)
+
+
+def exercise_legacy_escaped_name(escaped):
+    legacy_raw = "@bfs-hex-literal"
+    legacy_visible = escape_component(legacy_raw)
+    (escaped / legacy_raw).write_bytes(b"legacy")
+    require(legacy_visible in os.listdir(escaped),
+            "short reserved-prefix name changed its legacy encoding")
+    require((escaped / legacy_visible).read_bytes() == b"legacy",
+            "legacy short escape did not resolve")
+    return legacy_visible
+
+
+def exercise_compact_name_links(escaped, escaped_names):
+    renamed = escaped / "renamed-long-name"
+    os.rename(escaped / escaped_names[0], renamed)
+    require(renamed.read_bytes() == b"escaped-0", "compact-name rename lost data")
+    os.rename(renamed, escaped / escaped_names[0])
+    linked = escaped / "long-link"
+    os.link(escaped / escaped_names[1], linked)
+    require(linked.read_bytes() == b"escaped-1", "compact-name hard link differs")
+    symbolic = escaped / "long-symlink"
+    os.symlink(escaped_names[2], symbolic)
+    require(symbolic.read_bytes() == b"escaped-2", "compact-name symlink did not resolve")
+    os.unlink(escaped / escaped_names[1])
+    require(linked.read_bytes() == b"escaped-1", "compact-name unlink broke its hard link")
+    os.unlink(linked)
+    os.unlink(escaped / escaped_names[2])
+    os.unlink(symbolic)
+    os.unlink(escaped / escaped_names[0])
+
+
 def exercise_long_names(image, mountpoint):
     longest = "L" * LONG_NAME_MAX
     process = mount(image, mountpoint, read_write=True, long_names=True)
@@ -507,6 +571,16 @@ def exercise_long_names(image, mountpoint):
         work.mkdir()
         (work / longest).write_bytes(b"longest")
         os.mkdir(work / ("D" * (SHORT_NAME_MAX + 1)))
+        escaped = work / "escaped"
+        escaped.mkdir()
+        # Hex encoding fits exactly at 123 bytes. The next byte needs
+        # the compact prefix, which also accommodates the 255-byte limit.
+        escaped_names = exercise_compact_escaped_names(escaped)
+        exercise_compact_escaped_directory(escaped)
+        legacy_visible = exercise_legacy_escaped_name(escaped)
+        exercise_compact_name_links(escaped, escaped_names)
+        os.unlink(escaped / legacy_visible)
+        os.rmdir(escaped)
         expect_errno(errno.ENAMETOOLONG, lambda: (work / ("x" * 256)).write_bytes(b"invalid"))
     finally:
         unmount(process, mountpoint)
@@ -675,7 +749,32 @@ def exercise_amiga_image(image, mountpoint):
     require(sha256(image) == before, "read-only FUSE mount changed the Amiga image")
 
 
-def main():
+def exercise_binary_name(image, mountpoint):
+    require(run(str(FIXTURE), str(image), "--binary-name").returncode == 0,
+            "cannot create binary-name fixture")
+    process = mount(image, mountpoint, read_write=True, long_names=True)
+    try:
+        def alias():
+            entries = [name for name in os.listdir(mountpoint) if name.startswith("@bfs-hex-@")]
+            require(len(entries) == 1, "binary name missing or duplicated")
+            return mountpoint / entries[0]
+
+        before = alias()
+        require(before.read_bytes() == b"live contents", "binary alias resolves incorrectly")
+        (mountpoint / "sibling").touch()
+        expect_errno(errno.ENOENT, before.stat)
+        after = alias()
+        require(before != after, "binary alias generation did not change")
+        after.rename(mountpoint / "recovered")
+        require((mountpoint / "recovered").read_bytes() == b"live contents",
+                "renaming a binary alias lost the file")
+    finally:
+        unmount(process, mountpoint)
+    require(run(str(BFS), "check", str(image)).returncode == 0,
+            "binary name recovery left inconsistent metadata")
+
+
+def parse_arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument("--amiga-image", type=Path)
     parser.add_argument("--writable-image-output", type=Path)
@@ -686,7 +785,10 @@ def main():
     parser.add_argument("--hard-link", action="store_true")
     parser.add_argument("--disk-pressure", action="store_true")
     parser.add_argument("--interrupted-daemon", action="store_true")
-    args = parser.parse_args()
+    return parser.parse_args()
+
+
+def run_qualification(args, temporary):
     legal_block_sizes = {1024, 2048, 4096, 8192, 16384, 32768, 65536}
     require(args.block_size in legal_block_sizes, "unsupported BFS block size")
     require(args.block_count >= 64, "fixture block count is too small")
@@ -696,42 +798,47 @@ def main():
     require(BFS.is_file() and os.access(BFS, os.X_OK), "bfs is not built")
     require(FIXTURE.is_file() and os.access(FIXTURE, os.X_OK), "fixture writer is not built")
     require(shutil.which("fusermount3"), "fusermount3 is required")
+    image = temporary / "fixture.bfs"
+    fixture_arguments = [str(FIXTURE), str(image), "--directory-scale", "--block-size",
+                         str(args.block_size), "--block-count", str(args.block_count),
+                         "--format-options", str(args.format_options)]
+    if args.hard_link:
+        fixture_arguments.append("--hard-link")
+    require(run(*fixture_arguments).returncode == 0,
+            "cannot create FUSE fixture")
+    require(oracle_result(image)["superblock"]["options"] == args.format_options,
+            "fixture format options differ")
+    mountpoint = temporary / "mount"
+    mountpoint.mkdir()
+    exercise_fixture(image, mountpoint)
+    exercise_writable_fixture(image, mountpoint)
+    exercise_long_names(image, mountpoint)
+    exercise_binary_name(temporary / "binary.bfs", mountpoint)
+    if args.disk_pressure:
+        process = mount(image, mountpoint, read_write=True)
+        try:
+            exercise_disk_pressure(mountpoint / "rw", args.block_size)
+        finally:
+            unmount(process, mountpoint)
+    exercise_rejections(image, temporary)
+    if args.amiga_image:
+        require(args.amiga_image.is_file(), "Amiga image is missing")
+        exercise_amiga_image(args.amiga_image, mountpoint)
+    if args.writable_image_output:
+        shutil.copyfile(image, args.writable_image_output)
+        oracle_result(args.writable_image_output)
+    if args.interrupted_image_output:
+        create_interrupted_open_unlink_image(image, mountpoint,
+                                             args.interrupted_image_output)
+    if args.interrupted_daemon:
+        create_interrupted_open_unlink_image(image, mountpoint,
+                                             temporary / "interrupted.bfs")
+
+
+def main():
+    args = parse_arguments()
     with tempfile.TemporaryDirectory(prefix="bfs-mount-test-") as directory:
-        temporary = Path(directory)
-        image = temporary / "fixture.bfs"
-        fixture_arguments = [str(FIXTURE), str(image), "--directory-scale", "--block-size",
-                             str(args.block_size), "--block-count", str(args.block_count),
-                             "--format-options", str(args.format_options)]
-        if args.hard_link:
-            fixture_arguments.append("--hard-link")
-        require(run(*fixture_arguments).returncode == 0,
-                "cannot create FUSE fixture")
-        require(oracle_result(image)["superblock"]["options"] == args.format_options,
-                "fixture format options differ")
-        mountpoint = temporary / "mount"
-        mountpoint.mkdir()
-        exercise_fixture(image, mountpoint)
-        exercise_writable_fixture(image, mountpoint)
-        exercise_long_names(image, mountpoint)
-        if args.disk_pressure:
-            process = mount(image, mountpoint, read_write=True)
-            try:
-                exercise_disk_pressure(mountpoint / "rw", args.block_size)
-            finally:
-                unmount(process, mountpoint)
-        exercise_rejections(image, temporary)
-        if args.amiga_image:
-            require(args.amiga_image.is_file(), "Amiga image is missing")
-            exercise_amiga_image(args.amiga_image, mountpoint)
-        if args.writable_image_output:
-            shutil.copyfile(image, args.writable_image_output)
-            oracle_result(args.writable_image_output)
-        if args.interrupted_image_output:
-            create_interrupted_open_unlink_image(image, mountpoint,
-                                                 args.interrupted_image_output)
-        if args.interrupted_daemon:
-            create_interrupted_open_unlink_image(image, mountpoint,
-                                                 temporary / "interrupted.bfs")
+        run_qualification(args, Path(directory))
     print("FUSE qualification passed")
 
 

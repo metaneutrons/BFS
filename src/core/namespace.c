@@ -463,9 +463,8 @@ static bfs_err_t fs_reap_unlinked_file_unlocked(bfs_fs_t *fs, uint32_t ino)
 
 typedef struct {
     const bfs_fs_t *fs;
-    uint32_t *items;
+    uint32_t items[32];
     size_t count;
-    size_t capacity;
     bfs_err_t error;
 } fs_unlinked_scan_t;
 
@@ -485,41 +484,30 @@ static bool fs_collect_unlinked_inode(const void *key, const void *value, void *
         scan->error = BFS_ERR_CORRUPT;
         return false;
     }
-    if (scan->count == scan->capacity) {
-        size_t capacity = scan->capacity ? scan->capacity * 2u : 16u;
-        if (capacity < scan->capacity || capacity > SIZE_MAX / sizeof(*scan->items) ||
-            scan->count > capacity) {
-            scan->error = BFS_ERR_NOMEM;
-            return false;
-        }
-        uint32_t *items = malloc(capacity * sizeof(*items));
-        if (!items) {
-            scan->error = BFS_ERR_NOMEM;
-            return false;
-        }
-        if (scan->items) {
-            for (size_t index = 0; index < scan->count; index++)
-                items[index] = scan->items[index];
-            free(scan->items);
-        }
-        scan->items = items;
-        scan->capacity = capacity;
-    }
     scan->items[scan->count++] = ino;
-    return true;
+    return scan->count < sizeof(scan->items) / sizeof(scan->items[0]);
 }
 
 bfs_err_t bfs_fs_reap_unlinked_on_mount_unlocked(bfs_fs_t *fs)
 {
     if (!fs || !fs->mounted || fs->read_only) return BFS_ERR_INVAL;
+    /* Mutate only after the scan has stopped. Resume by key, never via
+     * an old leaf address. A clean mount needs one scan and no heap. */
     fs_unlinked_scan_t scan = { .fs = fs };
-    /* The scan reads the inode tree directly; during mount no inode is pending. */
-    bfs_err_t err = bfs_btree_scan(&fs->inode_tree, NULL, fs_collect_unlinked_inode, &scan);
-    if (err == BFS_OK) err = scan.error;
-    for (size_t index = 0; err == BFS_OK && index < scan.count; index++)
-        err = fs_reap_unlinked_file_unlocked(fs, scan.items[index]);
-    free(scan.items);
-    return err;
+    uint32_t start = 0;
+    for (;;) {
+        scan.count = 0;
+        bfs_err_t err = bfs_btree_scan(&fs->inode_tree, start ? &start : NULL,
+                                       fs_collect_unlinked_inode, &scan);
+        if (err != BFS_OK) return err;
+        if (scan.error != BFS_OK) return scan.error;
+        for (size_t i = 0; i < scan.count; i++) {
+            err = fs_reap_unlinked_file_unlocked(fs, scan.items[i]);
+            if (err != BFS_OK) return err;
+        }
+        if (scan.count < sizeof(scan.items) / sizeof(scan.items[0])) return BFS_OK;
+        start = bfs_be32(scan.items[scan.count - 1] + 1);
+    }
 }
 
 typedef struct { uint32_t count; } empty_check_t;

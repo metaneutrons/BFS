@@ -471,21 +471,27 @@ static void test_out_of_space(void)
     TEST_ASSERT(bio != NULL);
 
     bfs_freespace_t fs;
-    bfs_freespace_init(&fs, bio, BFS_BLK_NULL, 1);
-    bfs_freespace_add(&fs, DATA_START, 30);
-    bfs_freespace_refill_reserve(&fs);
+    TEST_ASSERT_EQ(bfs_freespace_init(&fs, bio, BFS_BLK_NULL, 1), BFS_OK);
+    TEST_ASSERT_EQ(bfs_freespace_add(&fs, DATA_START, 30), BFS_OK);
+    TEST_ASSERT_EQ(bfs_freespace_refill_reserve(&fs), BFS_OK);
 
-    /* Allocate all blocks */
-    bfs_blk_t blk;
-    int count = 0;
-    while ((blk = bfs_freespace_alloc(&fs, 1)) != BFS_BLK_NULL)
+    bool allocated[32] = {false};
+    uint32_t count = 0;
+    for (;;) {
+        bfs_blk_t blk = bfs_freespace_alloc(&fs, 1);
+        if (blk == BFS_BLK_NULL) break;
+        TEST_ASSERT(blk >= DATA_START && blk < 32 && !allocated[blk]);
+        allocated[blk] = true;
         count++;
-
-    /* Should have allocated some blocks (not all 30 due to tree overhead + reserve) */
-    TEST_ASSERT(count >= 0);
-
-    /* Alloc should eventually fail */
-    /* (may already have failed above) */
+    }
+    /* When the last extent disappears the tree can return its root
+     * through the reserve. Every returned block was checked above. */
+    TEST_ASSERT_EQ(count, 30);
+    TEST_ASSERT_EQ(fs.last_error, BFS_ERR_NOSPC);
+    uint32_t remaining = fs.total_free;
+    TEST_ASSERT_EQ(bfs_freespace_alloc(&fs, 1), BFS_BLK_NULL);
+    TEST_ASSERT_EQ(fs.last_error, BFS_ERR_NOSPC);
+    TEST_ASSERT_EQ(fs.total_free, remaining);
 
     bfs_bio_close(bio);
     unlink(TEST_IMG);

@@ -39,6 +39,17 @@ static void usage(void)
     bfs_put("  bfs commit DRIVE: [SYNC|DELAYED]\n");
 }
 
+static int finish_command(int result)
+{
+    if (bfs_output_failed()) {
+        /* DOS return codes keep an output failure distinct from command errors.
+         * The second status tells scripts that the operation already completed. */
+        return bfs_mutation_completed() ? BFS_CLI_MUTATION_OUTPUT_FAILURE
+                                        : BFS_CLI_OUTPUT_FAILURE;
+    }
+    return result;
+}
+
 /* Show or change when the handler commits: DELAYED (default) commits within
  * about a second, SYNC at every close and metadata change. */
 int bfs_commit_command(const char *drive, const char *mode)
@@ -68,6 +79,7 @@ int bfs_commit_command(const char *drive, const char *mode)
         PrintFault(IoErr(), DOS_CSTR("bfs commit"));
         return 20;
     }
+    if (mode) bfs_note_mutation_completed();
     bfs_put(drive);
     bfs_put(result == BFS_COMMIT_MODE_SYNC ? " commits SYNC\n" : " commits DELAYED\n");
     return 0;
@@ -148,6 +160,49 @@ int bfs_info_command(const char *drive)
     return 0;
 }
 
+static int dispatch_command(const char *command, const char *first,
+                            const char *second, const char *third,
+                            const char *fourth)
+{
+    if (bfs_equal_nocase(command, "format")) {
+        if (!first || !second || fourth || (third && !bfs_equal_nocase(third, "force"))) {
+            usage();
+            return 10;
+        }
+        return bfs_format_command(first, second, third != NULL);
+    }
+    if (bfs_equal_nocase(command, "snapshot")) {
+        if (!first || !second) {
+            usage();
+            return 10;
+        }
+        return bfs_snapshot_command(first, second, third, fourth);
+    }
+    if (bfs_equal_nocase(command, "info")) {
+        if (!first || second || third || fourth) {
+            usage();
+            return 10;
+        }
+        return bfs_info_command(first);
+    }
+    if (bfs_equal_nocase(command, "commit")) {
+        if (!first || third || fourth) {
+            usage();
+            return 10;
+        }
+        return bfs_commit_command(first, second);
+    }
+    if (bfs_equal_nocase(command, "check")) {
+        if (!first || second || third || fourth) {
+            usage();
+            return 10;
+        }
+        return bfs_check_command(first);
+    }
+    usage();
+    return 10;
+}
+
 int main(void)
 {
     struct Process *process = (struct Process *)FindTask(NULL);
@@ -162,12 +217,13 @@ int main(void)
     int result;
 
     (void)version;
+    bfs_output_reset();
     process->pr_WindowPtr = (APTR)-1;
     rdargs = ReadArgs(DOS_CSTR("COMMAND/A,ARG1,ARG2,ARG3,ARG4"), arguments, NULL);
     if (!rdargs) {
         usage();
         process->pr_WindowPtr = old_window;
-        return 10;
+        return finish_command(10);
     }
 
     command = (const char *)arguments[0];
@@ -175,47 +231,9 @@ int main(void)
     second = (const char *)arguments[2];
     third = (const char *)arguments[3];
     fourth = (const char *)arguments[4];
-    if (bfs_equal_nocase(command, "format")) {
-        if (!first || !second || fourth || (third && !bfs_equal_nocase(third, "force"))) {
-            usage();
-            result = 10;
-        } else {
-            result = bfs_format_command(first, second, third != NULL);
-        }
-    } else if (bfs_equal_nocase(command, "snapshot")) {
-        if (!first || !second) {
-            usage();
-            result = 10;
-        } else {
-            result = bfs_snapshot_command(first, second, third, fourth);
-        }
-    } else if (bfs_equal_nocase(command, "info")) {
-        if (!first || second || third || fourth) {
-            usage();
-            result = 10;
-        } else {
-            result = bfs_info_command(first);
-        }
-    } else if (bfs_equal_nocase(command, "commit")) {
-        if (!first || third || fourth) {
-            usage();
-            result = 10;
-        } else {
-            result = bfs_commit_command(first, second);
-        }
-    } else if (bfs_equal_nocase(command, "check")) {
-        if (!first || second || third || fourth) {
-            usage();
-            result = 10;
-        } else {
-            result = bfs_check_command(first);
-        }
-    } else {
-        usage();
-        result = 10;
-    }
+    result = dispatch_command(command, first, second, third, fourth);
 
     FreeArgs(rdargs);
     process->pr_WindowPtr = old_window;
-    return result;
+    return finish_command(result);
 }

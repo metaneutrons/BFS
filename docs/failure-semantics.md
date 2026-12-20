@@ -99,6 +99,11 @@ reserve memory beyond the inline 16,384-entry queue before changing references.
 These operations require memory proportional to the largest reclaim unit and
 can fail with an allocation error. They do not impose a fixed 64 MiB file limit.
 
+Each publication drains deferred blocks and requires a successful device
+barrier before writing the next superblock. The second barrier confirms that
+superblock. Each reclamation pass repeats these steps. Ordered mode adds a
+retryable preflush before settlement.
+
 Eligible no-snapshot, single-leaf commits settle deferred frees in a private
 replacement leaf before publication. Allocation stays frozen across a successful
 metadata fence, the superblock write and its successful flush. Thus a failed
@@ -113,6 +118,25 @@ publication and reclamation can leave allocated, unreachable blocks; offline
 read-only `bfs check` run does not commit metadata or resume unfinished snapshot deletion. An image
 with unfinished deletion requires a writable recovery pass before it can be
 fully checked. Checking an image that is mounted elsewhere is unsupported.
+
+The checker compares every live and snapshot namespace with its own inode
+link counts and sums disjoint free extents in 64 bits. A completed check that
+finds structural errors suppresses leak estimates and disables repair.
+A failed read or allocation stops the scan. Host diagnostics identify the
+phase, tree root or payload block, and inode when available. Repair reports
+a confirmed block count only after successful commit. If repair fails,
+abandon the mount and inspect the committed state before trying again.
+
+| CLI outcome | Host status | Amiga status |
+| --- | ---: | ---: |
+| Standard output failed | 3 | 21 |
+| Output failed after a completed change | 4 | 22 |
+| Check or repair interrupted by an operational error | 5 | 20 |
+
+The host check statuses for clean, warnings and structural findings remain
+0, 1 and 2. Open and mount errors have their own diagnostics. A write to a
+closed pipe counts as an output error. Inspect state before repeating an
+operation whose confirmation was lost.
 
 Host fault injection and emulator tests do not establish physical Apollo 68080
 hardware qualification, storage-device flush correctness or absence of all bugs.
