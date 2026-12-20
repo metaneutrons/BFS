@@ -118,7 +118,7 @@ def mounted_manifest(root):
     return sorted(entries, key=lambda item: item["path"])
 
 
-def small_buffer_dirent_names(directory):
+def small_buffer_dirent_names(directory, buffer_size=128):
     syscall_number = {
         "aarch64": 61,
         "amd64": 217,
@@ -127,32 +127,39 @@ def small_buffer_dirent_names(directory):
     }.get(platform.machine().lower())
     require(syscall_number is not None, "unsupported Linux architecture for getdents64 qualification")
     descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    names = set()
+    libc = ctypes.CDLL(None, use_errno=True)
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        last_next_offset = -1
-        for _ in range(128):
-            buffer = ctypes.create_string_buffer(128)
-            count = libc.syscall(syscall_number, descriptor, buffer, len(buffer))
-            if count < 0:
-                error = ctypes.get_errno()
-                raise OSError(error, os.strerror(error))
-            if count == 0:
-                return names
-            offset = 0
-            while offset < count:
-                record_length = int.from_bytes(buffer.raw[offset + 16:offset + 18], "little")
-                require(record_length >= 20 and offset + record_length <= count,
-                        "invalid getdents64 record")
-                next_offset = int.from_bytes(buffer.raw[offset + 8:offset + 16], "little")
-                require(next_offset > last_next_offset,
-                        f"directory stream did not advance: {next_offset} after {last_next_offset}")
-                last_next_offset = next_offset
-                name = buffer.raw[offset + 19:offset + record_length].split(b"\0", 1)[0]
-                if name not in (b".", b".."):
-                    names.add(os.fsdecode(name))
-                offset += record_length
-        raise RuntimeError("directory stream did not terminate within 128 getdents64 calls")
+        def read_pass():
+            names = set()
+            last_next_offset = -1
+            for _ in range(128):
+                buffer = ctypes.create_string_buffer(buffer_size)
+                count = libc.syscall(syscall_number, descriptor, buffer, len(buffer))
+                if count < 0:
+                    error = ctypes.get_errno()
+                    raise OSError(error, os.strerror(error))
+                if count == 0:
+                    return names
+                offset = 0
+                while offset < count:
+                    record_length = int.from_bytes(buffer.raw[offset + 16:offset + 18], "little")
+                    require(record_length >= 20 and offset + record_length <= count,
+                            "invalid getdents64 record")
+                    next_offset = int.from_bytes(buffer.raw[offset + 8:offset + 16], "little")
+                    require(next_offset > last_next_offset,
+                            f"directory stream did not advance: {next_offset} after {last_next_offset}")
+                    last_next_offset = next_offset
+                    name = buffer.raw[offset + 19:offset + record_length].split(b"\0", 1)[0]
+                    if name not in (b".", b".."):
+                        names.add(os.fsdecode(name))
+                    offset += record_length
+            raise RuntimeError("directory stream did not terminate within 128 getdents64 calls")
+
+        names = read_pass()
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        rewound_names = read_pass()
+        require(rewound_names == names, "rewound directory stream differs")
+        return names
     finally:
         os.close(descriptor)
 
@@ -507,6 +514,58 @@ def exercise_long_names(image, mountpoint):
         work.mkdir()
         (work / longest).write_bytes(b"longest")
         os.mkdir(work / ("D" * (SHORT_NAME_MAX + 1)))
+        escaped = work / "escaped"
+        escaped.mkdir()
+        # Hex encoding fits exactly at 123 bytes. The next byte needs
+        # the compact prefix, which also accommodates the 255-byte limit.
+        escaped_names = (
+            escape_component("@bfs-hex-" + "p" * 114),
+            "@bfs-h:" + "q" * 115,
+            "@bfs-h:" + "A" * 246,
+        )
+        for index, name in enumerate(escaped_names):
+            path = escaped / name
+            path.write_bytes(f"escaped-{index}".encode("ascii"))
+            require(path.read_bytes() == f"escaped-{index}".encode("ascii"),
+                    f"compact escaped name {index} did not reopen")
+        visible = set(os.listdir(escaped))
+        require(visible == set(escaped_names),
+                f"long escaped names were not listed reversibly: {sorted(visible)}")
+        require(small_buffer_dirent_names(escaped, 320) == visible,
+                "paged directory read lost a long escaped name")
+
+        compact_directory = "@bfs-h:" + "d" * 115
+        os.mkdir(escaped / compact_directory)
+        require(compact_directory in os.listdir(escaped),
+                "long escaped directory was not listed reversibly")
+        os.rmdir(escaped / compact_directory)
+
+        legacy_raw = "@bfs-hex-literal"
+        legacy_visible = escape_component(legacy_raw)
+        (escaped / legacy_raw).write_bytes(b"legacy")
+        require(legacy_visible in os.listdir(escaped),
+                "short reserved-prefix name changed its legacy encoding")
+        require((escaped / legacy_visible).read_bytes() == b"legacy",
+                "legacy short escape did not resolve")
+
+        renamed = escaped / "renamed-long-name"
+        os.rename(escaped / escaped_names[0], renamed)
+        require(renamed.read_bytes() == b"escaped-0", "compact-name rename lost data")
+        os.rename(renamed, escaped / escaped_names[0])
+        linked = escaped / "long-link"
+        os.link(escaped / escaped_names[1], linked)
+        require(linked.read_bytes() == b"escaped-1", "compact-name hard link differs")
+        symbolic = escaped / "long-symlink"
+        os.symlink(escaped_names[2], symbolic)
+        require(symbolic.read_bytes() == b"escaped-2", "compact-name symlink did not resolve")
+        os.unlink(escaped / escaped_names[1])
+        require(linked.read_bytes() == b"escaped-1", "compact-name unlink broke its hard link")
+        os.unlink(linked)
+        os.unlink(escaped / escaped_names[2])
+        os.unlink(symbolic)
+        os.unlink(escaped / escaped_names[0])
+        os.unlink(escaped / legacy_visible)
+        os.rmdir(escaped)
         expect_errno(errno.ENAMETOOLONG, lambda: (work / ("x" * 256)).write_bytes(b"invalid"))
     finally:
         unmount(process, mountpoint)
@@ -675,6 +734,31 @@ def exercise_amiga_image(image, mountpoint):
     require(sha256(image) == before, "read-only FUSE mount changed the Amiga image")
 
 
+def exercise_binary_name(image, mountpoint):
+    require(run(str(FIXTURE), str(image), "--binary-name").returncode == 0,
+            "cannot create binary-name fixture")
+    process = mount(image, mountpoint, read_write=True, long_names=True)
+    try:
+        def alias():
+            entries = [name for name in os.listdir(mountpoint) if name.startswith("@bfs-hex-@")]
+            require(len(entries) == 1, "binary name missing or duplicated")
+            return mountpoint / entries[0]
+
+        before = alias()
+        require(before.read_bytes() == b"live contents", "binary alias resolves incorrectly")
+        (mountpoint / "sibling").touch()
+        expect_errno(errno.ENOENT, before.stat)
+        after = alias()
+        require(before != after, "binary alias generation did not change")
+        after.rename(mountpoint / "recovered")
+        require((mountpoint / "recovered").read_bytes() == b"live contents",
+                "renaming a binary alias lost the file")
+    finally:
+        unmount(process, mountpoint)
+    require(run(str(BFS), "check", str(image)).returncode == 0,
+            "binary name recovery left inconsistent metadata")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--amiga-image", type=Path)
@@ -713,6 +797,7 @@ def main():
         exercise_fixture(image, mountpoint)
         exercise_writable_fixture(image, mountpoint)
         exercise_long_names(image, mountpoint)
+        exercise_binary_name(temporary / "binary.bfs", mountpoint)
         if args.disk_pressure:
             process = mount(image, mountpoint, read_write=True)
             try:

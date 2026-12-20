@@ -33,6 +33,7 @@ int main(int argc, char **argv)
 {
     bool directory_scale = false;
     bool long_names = false;
+    bool binary_name = false;
     bool hard_link = false;
     bool leaked_allocation = false;
     uint32_t block_size = DEFAULT_BLOCK_SIZE;
@@ -42,6 +43,7 @@ int main(int argc, char **argv)
     for (int index = 2; index < argc; index++) {
         if (strcmp(argv[index], "--directory-scale") == 0) directory_scale = true;
         else if (strcmp(argv[index], "--long-names") == 0) long_names = true;
+        else if (strcmp(argv[index], "--binary-name") == 0) binary_name = true;
         else if (strcmp(argv[index], "--hard-link") == 0) hard_link = true;
         else if (strcmp(argv[index], "--leak") == 0) leaked_allocation = true;
         else if (strcmp(argv[index], "--block-size") == 0 && index + 1 < argc &&
@@ -96,6 +98,14 @@ int main(int argc, char **argv)
         error = bfs_fs_make_hardlink(&fs, BFS_ROOT_INO, "oracle-hardlink", 15, oracle_inode);
     if (error == BFS_OK)
         error = bfs_fs_create_file(&fs, BFS_ROOT_INO, "@bfs-hex-literal", 16, &inode);
+    if (error == BFS_OK && binary_name) {
+        /* A length-delimited component that cannot cross the FUSE ABI
+         * verbatim and exceeds NAME_MAX when hex-escaped. */
+        char name[BFS_NAME_MAX];
+        memset(name, 'x', sizeof(name));
+        name[120] = 0;
+        error = bfs_fs_make_hardlink(&fs, BFS_ROOT_INO, name, sizeof(name), oracle_inode);
+    }
     if (error == BFS_OK && directory_scale) {
         for (unsigned index = 0; index < 16 && error == BFS_OK; index++) {
             char name[16];

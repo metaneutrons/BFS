@@ -29,16 +29,32 @@ AmigaDOS renames the spelling in one step, as the
 
 ### FUSE name encoding
 
-Linux names cannot contain NUL or slash and reserves `.` and `..`. The mapping
+Linux forbids NUL and slash in names and reserves `.` and `..`. The mapping
 must be injective even for malformed or old media that contain such bytes:
 
-* A BFS name is emitted unchanged only when it contains neither NUL nor slash,
+* A BFS name is emitted unchanged only when it contains no NUL, slash or colon,
   is neither `.` nor `..`, and does not start with the ASCII prefix
   `@bfs-hex-`.
-* Every other BFS name is emitted as `@bfs-hex-` followed by two uppercase hex
-  digits for every source byte. The prefix itself is escaped by the first rule.
-* Lookup decodes only this exact escaped form. A malformed escape is an
-  ordinary direct name and is looked up as such.
+* Every other BFS name of at most 123 bytes is emitted as `@bfs-hex-` followed
+  by two uppercase hex digits for every source byte. The prefix itself is
+  escaped by the first rule. This is the established spelling for names whose
+  complete escape fits within Linux `NAME_MAX`.
+* A valid BFS name longer than 123 bytes that starts with `@bfs-hex-` is emitted
+  as `@bfs-h:` followed by the bytes after that prefix. This component is at
+  most 253 bytes. The colon belongs to the FUSE spelling and cannot occur in a
+  valid BFS name, so it cannot collide with a stored name. Lookup reconstructs
+  the reserved prefix and tail. The same spelling is accepted for create,
+  rename, and hard-link destinations.
+* Any other name whose hex escape would exceed `NAME_MAX` is emitted as a
+  directory-position alias in the reserved form
+  `@bfs-hex-@<generation>-<hash>-<ordinal>`. The alias resolves within its
+  parent directory to the exact entry at that key position. It is local to the
+  current mount and is never written to disk. A namespace mutation of that
+  directory advances its alias generation, after which old aliases return
+  `ENOENT`.
+* Lookup decodes only a complete recognized escape or alias. A malformed
+  `@bfs-hex-` spelling remains an ordinary direct name except for the reserved
+  40-byte alias form, which fails lookup if invalid or stale.
 
 The conversion preserves all source bytes and has no Unicode normalization.
 M6 must use this same mapping for all mutating operations. A new writable name
@@ -127,10 +143,13 @@ adapter receives it; requests that reach the adapter receive `EOPNOTSUPP` for
 the unsupported metadata operations above.
 
 Directory cookies are stable and strictly increasing while the directory is
-unchanged. A namespace mutation of that directory invalidates previously
-returned cookies; callers must restart enumeration at offset zero. This is the
-defined readdir contract for the serialized M6 dispatcher and avoids claiming
-a snapshot that the on-disk directory index does not provide.
+unchanged. Entry cookies follow the directory tree's `(name hash, ordinal)` key
+order. The B+tree scan seeks directly to the key in the supplied cookie.
+Rewinding to offset zero resets the stream. A namespace mutation of that
+directory invalidates previously returned cookies and position aliases; callers must restart enumeration at offset zero.
+The adapter rejects a stale nonzero cookie with `EINVAL`. This is the defined
+readdir contract for the serialized M6 dispatcher and avoids claiming a
+snapshot that the on-disk directory index does not provide.
 
 Core-to-POSIX error mapping is fixed: not found is `ENOENT`, duplicate is
 `EEXIST`, invalid input is `EINVAL`, not a directory is `ENOTDIR`, a directory
