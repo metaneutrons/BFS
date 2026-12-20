@@ -588,8 +588,9 @@ amiga-test: amiga
 # The integration suite installs the same public administration command that
 # is shipped in release builds.  Keep a named target so CI, compatibility
 # tests, and local invocation cannot silently exercise different binaries.
-$(BUILD_AMIGA)/bfs: $(TOOL_SRCS_BFS) tools/bfs_command.h \
-		src/amiga/snapshot_protocol.h
+$(BUILD_AMIGA)/bfs: $(TOOL_SRCS_BFS) tools/bfs_command.h Makefile version.txt \
+		src/amiga/snapshot_protocol.h src/amiga/commit_protocol.h src/amiga/dos_string.h \
+		include/bfs_diagnostics.h include/bfs_dos_name.h include/bfs_types.h
 	@mkdir -p $(BUILD_AMIGA)
 	$(AMIGA_CC) $(AMIGA_TOOL_FLAGS) \
 		-o $@ $(TOOL_SRCS_BFS) $(AMIGA_TOOL_LDFLAGS)
