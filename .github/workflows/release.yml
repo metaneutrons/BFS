@@ -155,11 +155,32 @@ jobs:
           BFS_AROS_DIR: ${{ runner.temp }}/aros
           BFS_BUILD_DIR: ${{ runner.temp }}/smoke-positive
           BFS_HANDLER: ${{ runner.temp }}/candidate/bfs-${{ needs.identity.outputs.tag }}-amiga/bfshandler.020
+          BFS_GUEST_CLI: ${{ runner.temp }}/candidate/bfs-${{ needs.identity.outputs.tag }}-amiga/bfs
           BFS_TEST_BINARY: ${{ runner.temp }}/candidate/bfs-${{ needs.identity.outputs.tag }}-amiga/bfs-test
           BFS_TEST_HDF: ${{ github.workspace }}/smoke/bfs-smoke.hdf
         run: |
           set -euo pipefail
           timeout --signal=TERM --kill-after=30s 2500s emulator-test/ci-test.sh
+          cd "$RUNNER_TEMP/candidate/bfs-${TAG}-amiga"
+          {
+            printf 'binary\tsha256\tbuild_cpu\tguest_cpu\trom\tdevice\tchecks\thardware\n'
+            for file in bfshandler bfshandler.* bfs bfs-test; do
+              case "$file" in
+                bfshandler.020|bfs|bfs-test)
+                  cpu=68020
+                  qualification=$'68040\tAROS (executed.sha256)\tFS-UAE HDF\tinfo,check,bfs-test' ;;
+                bfshandler)
+                  cpu=68020
+                  qualification=$'-\t-\t-\tidentical to bfshandler.020' ;;
+                bfshandler.0[3468]0)
+                  cpu="68${file##*.}"
+                  qualification=$'-\t-\t-\tbuild,archive' ;;
+                *) continue ;;
+              esac
+              hash=$(sha256sum "$file")
+              printf '%s\t%s\t%s\t%s\tuntested\n' "$file" "${hash%% *}" "$cpu" "$qualification"
+            done
+          } > "$BFS_BUILD_DIR/qualification.tsv"
 
       - name: Prove corrupted handler is rejected
         env:
@@ -197,6 +218,7 @@ jobs:
           name: release-smoke-evidence
           path: |
             ${{ runner.temp }}/smoke-positive/emulator/run.*
+            ${{ runner.temp }}/smoke-positive/qualification.tsv
             ${{ runner.temp }}/smoke-negative/emulator/run.*
             ${{ runner.temp }}/negative-smoke.log
           if-no-files-found: error

@@ -6,11 +6,12 @@
 > **⚠️ WARNING: Experimental software.** BFS has not yet been battle-tested.
 > Always keep backups of your data and use at your own risk.
 
-> **Release status:** v0.4.0 passes the host, Linux FUSE and AROS/FS-UAE
-> integration gates and ships handler builds for 68020, 68030, 68040, 68060 and
-> 68080. It writes on-disk format v3, which v0.1 drivers cannot read. Native
-> AROS x86_64 is not part of CI, and physical Apollo 68080 hardware and AMMX are
-> not qualified.
+> **Release qualification** · The [source version](version.txt) uses on-disk
+> format v3, unreadable by v0.1 drivers. The release gate boots the packaged
+> 68020 handler, CLI and integration tests on an emulated 68040 with AROS ROMs
+> and an HDF. The 68030, 68040, 68060 and 68080 variants get build and archive
+> checks only. Physical hardware, AMMX and native AROS x86_64 remain outside
+> this gate. See the [published releases](https://github.com/metaneutrons/BFS/releases).
 
 ## Motivation
 
@@ -425,8 +426,10 @@ available, the handler uses `Buffers` as given.
 File data moves between the device and the caller's buffer in transfers of
 up to `MaxTransfer` bytes. BFS uses the caller's memory directly only if it
 lies within the partition's `Mask`; otherwise, or if the Mountlist gives no
-`Mask`, it copies through a one-block buffer of `BufMemType`. Set `Mask` and
-`MaxTransfer` to what the controller supports, as for FFS or PFS3.
+`Mask`, it copies through a one-block buffer of `BufMemType`. BFS checks the replacement
+buffer as well. A transfer may be split into native-sector requests even
+within a single filesystem block. See [DMA limits](docs/amiga-dma.md)
+for mask requirements and the minimum transfer size.
 
 ## License
 
