@@ -19,4 +19,8 @@
 #define BFS_ACTION_CHECK 3005
 #define BFS_CHECK_REPORT_WORDS 4
 
+/* No arguments. A positive primary result gives a lower bound in bytes
+ * for the next CHECK on this volume. Older handlers return ACTION_NOT_KNOWN. */
+#define BFS_ACTION_CHECK_MINIMUM 3009
+
 #endif

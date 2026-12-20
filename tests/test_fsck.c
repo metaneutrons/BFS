@@ -369,6 +369,10 @@ static void test_link_counts_windows_and_free_total(void)
     bfs_fsck_report_t report;
     TEST_ASSERT_EQ(bfs_check_committed(bio, 126, &report), BFS_OK);
     TEST_ASSERT_EQ(report.errors + report.warnings, 0);
+    TEST_ASSERT_EQ(bfs_check_minimum_bytes(&fs, 0), 0);
+    TEST_ASSERT_EQ(bfs_check_minimum_bytes(&fs, 1), 0);
+    TEST_ASSERT_EQ(bfs_check_minimum_bytes(&fs, 127), sizeof(fs) + 126);
+    TEST_ASSERT_EQ(bfs_check_minimum_bytes(&fs, UINT32_MAX), sizeof(fs) + 2 * bio->block_count);
     TEST_ASSERT_EQ(bfs_fs_check_windowed(&fs, 1, &report), BFS_ERR_NOMEM);
     bfs_inode_t inode;
     TEST_ASSERT_EQ(bfs_inode_read(&fs.inode_tree, ino, &inode), BFS_OK);
@@ -416,6 +420,7 @@ static void test_zero_checksum_means_unchecked(void)
     TEST_ASSERT_EQ(bfs_inode_write(&fs.inode_tree, ino, &inode), BFS_OK);
     TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
     bfs_fsck_report_t report;
+    TEST_ASSERT_EQ(bfs_check_minimum_bytes(&fs, 37), sizeof(fs) + bio->block_size + 37);
     TEST_ASSERT_EQ(bfs_check_committed(bio, 37, &report), BFS_OK);
     TEST_ASSERT_EQ(report.errors, 0);
     TEST_ASSERT_EQ(report.warnings, 1);

@@ -4007,6 +4007,17 @@ static void HandlePacket(struct DosPacket *pkt, struct bfs_handler *h)
         break;
     }
 
+    case BFS_ACTION_CHECK_MINIMUM: {
+        uint32_t bytes = bfs_check_minimum_bytes(&h->fs, BFS_CHECK_MAP_BYTES);
+        if (!bytes || bytes > INT32_MAX) {
+            result.secondary = ERROR_BAD_NUMBER;
+            break;
+        }
+        result.value = bytes;
+        result.secondary = 0;
+        break;
+    }
+
     case BFS_ACTION_CHECK:
         PacketCheck(pkt, h, &result);
         break;

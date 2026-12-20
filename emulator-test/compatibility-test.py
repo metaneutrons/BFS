@@ -267,6 +267,10 @@ def check_snapshot_outputs(name, system):
     for filename, expected_output in SNAPSHOT_OUTPUTS.items():
         if expected_output not in outputs[filename]:
             raise ValueError(f"{name}: unexpected output from bfs command: {filename}")
+    estimate = outputs["check.txt"].splitlines()[0].split()
+    if (estimate[:4] != [b"Check", b"needs", b"at", b"least"] or
+            len(estimate) < 5 or int(estimate[4]) <= 8192):
+        raise ValueError(f"{name}: missing or implausible checker memory estimate")
     info = outputs["info.txt"]
     if (b"Block size: 4096\n" not in info or b" free\n" not in info or
             b"Commit:     " not in info):

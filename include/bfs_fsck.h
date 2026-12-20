@@ -40,6 +40,11 @@ bfs_err_t bfs_fs_check(bfs_fs_t *fs, bool repair, bfs_fsck_report_t *report);
  * full maps. Namespace storage is separate. The volume must remain stable. */
 bfs_err_t bfs_fs_check_windowed(bfs_fs_t *fs, uint32_t map_bytes, bfs_fsck_report_t *report);
 
+/* Additional heap for the committed mount, block maps and optional CRC
+ * buffer. Excludes variable namespace and tree scratch allocations.
+ * Returns zero for an invalid mount or an unusable or unbounded budget. */
+uint32_t bfs_check_minimum_bytes(const bfs_fs_t *fs, uint32_t map_bytes);
+
 /* Inspect a separate committed view. A completed scan (even with structural
  * findings) returns BFS_OK with its counters. A mount or transport failure
  * returns an error and does not produce a usable report. */

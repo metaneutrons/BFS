@@ -129,6 +129,14 @@ A failed mount, incomplete scan or failed teardown leaves all caller words
 untouched. A completed scan can return DOSTRUE with structural errors in
 word zero. Check the packet status before reading any words.
 
+Before requesting the scan, the CLI queries `BFS_ACTION_CHECK_MINIMUM`
+(3009, no arguments). Its positive primary result estimates the minimum
+additional heap in bytes for the second mount, both applicable maps and
+the optional data buffer. This query does no I/O and reserves no memory.
+Namespace and tree workspace varies with the volume contents. A zero result
+leaves the estimate unavailable, including with older handlers. The original
+four-word CHECK protocol is unchanged.
+
 The map budget defaults to 256 KiB combined. Define `BFS_CHECK_MAP_BYTES`
 at build time to tune it. One block requires one byte without snapshots or
 two bytes with snapshots. Large volumes repeat metadata walks per window.

@@ -739,6 +739,24 @@ static bfs_err_t check_windows(check_state_t *state, uint32_t capacity, bool rep
     return BFS_OK;
 }
 
+static uint32_t map_capacity(const bfs_fs_t *fs, uint32_t map_bytes)
+{
+    uint32_t count = fs->bio->block_count;
+    if (!map_bytes) return count;
+    uint32_t limit = fs->has_snapshots ? map_bytes / 2 : map_bytes;
+    return count < limit ? count : limit;
+}
+
+uint32_t bfs_check_minimum_bytes(const bfs_fs_t *fs, uint32_t map_bytes)
+{
+    if (!fs || !fs->mounted || !fs->bio || !map_bytes) return 0;
+    uint32_t capacity = map_capacity(fs, map_bytes);
+    if (!capacity) return 0;
+    uint32_t fixed = sizeof(*fs) + (fs->data_checksums ? fs->bio->block_size : 0);
+    uint32_t maps = fs->has_snapshots ? capacity * 2 : capacity;
+    return maps > UINT32_MAX - fixed ? 0 : fixed + maps;
+}
+
 static bfs_err_t check_with_budget(bfs_fs_t *fs, bool repair, uint32_t map_bytes,
                                    bfs_fsck_report_t *report)
 {
@@ -747,12 +765,8 @@ static bfs_err_t check_with_budget(bfs_fs_t *fs, bool repair, uint32_t map_bytes
     if (repair && fs->read_only) return BFS_ERR_UNSUPPORTED;
     if (fs->recovery_error != BFS_OK) return fs->recovery_error;
     check_state_t state = { .fs = fs, .block_count = fs->bio->block_count };
-    uint32_t capacity = state.block_count;
-    if (map_bytes) {
-        uint32_t limit = fs->has_snapshots ? map_bytes / 2 : map_bytes;
-        if (!limit) return BFS_ERR_NOMEM;
-        if (capacity > limit) capacity = limit;
-    }
+    uint32_t capacity = map_capacity(fs, map_bytes);
+    if (!capacity) return BFS_ERR_NOMEM;
     state.block_map = calloc(capacity, 1);
     if (fs->has_snapshots) state.reference_map = calloc(capacity, 1);
     if (fs->data_checksums) state.data_buffer = malloc(fs->bio->block_size);
