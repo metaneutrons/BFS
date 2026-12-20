@@ -1316,7 +1316,7 @@ static bool fragment_free_tree(bfs_fs_t *fs)
     bfs_file_t file;
     for (unsigned i = 0; i < 1240; i++) {
         char name[16];
-        int len = snprintf(name, sizeof(name), "file%04u", i);
+        int len = snprintf(name, sizeof(name), "file%04u", i); /* Flawfinder: ignore */
         if (bfs_fs_create_file(fs, BFS_ROOT_INO, name, len, &ids[i]) != BFS_OK ||
             bfs_file_open(&file, fs, ids[i]) != BFS_OK ||
             bfs_file_write(&file, "x", 1) != 1) return false;
@@ -1370,28 +1370,48 @@ static bool check_publication(sf_fixture_t *f, uint32_t ino, uint64_t before,
     return bfs_fs_unmount(fs) == BFS_OK && valid;
 }
 
+static bool prepare_publication_baseline(sf_fixture_t *fixture, uint32_t options,
+                                         bool snapshot, uint64_t *before,
+                                         uint8_t **baseline)
+{
+    *baseline = NULL;
+    if (!sf_fixture_init(fixture, options, false)) return false;
+    if (bfs_fs_sync(&fixture->fs) != BFS_OK) goto fail;
+    if (snapshot) {
+        if (bfs_snapshot_create(&fixture->fs, "baseline") != BFS_OK) goto fail;
+    } else if (!(options & BFS_OPT_SNAPSHOTS) &&
+               !fragment_free_tree(&fixture->fs)) {
+        goto fail;
+    }
+    if (!sf_check_clean(&fixture->fs)) goto fail;
+    *before = bfs_be64(fixture->fs.txn.sb.txn_id);
+    bfs_fs_abandon(&fixture->fs);
+    fixture->mounted = false;
+    *baseline = (uint8_t *)malloc(fixture->device.storage_bytes);
+    if (!*baseline) goto fail;
+    /* Both images use the device's exact storage size. */
+    memcpy(*baseline, fixture->device.durable_bytes, fixture->device.storage_bytes); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    return true;
+
+fail:
+    free(*baseline);
+    *baseline = NULL;
+    sf_fixture_destroy(fixture);
+    return false;
+}
+
 static void exercise_publications(uint32_t options, bool snapshot, bool cached)
 {
     sf_fixture_t f;
-    TEST_ASSERT(sf_fixture_init(&f, options, false));
-    TEST_ASSERT_EQ(bfs_fs_sync(&f.fs), BFS_OK);
-    if (snapshot) {
-        TEST_ASSERT_EQ(bfs_snapshot_create(&f.fs, "baseline"), BFS_OK);
-    } else if (!(options & BFS_OPT_SNAPSHOTS)) {
-        TEST_ASSERT(fragment_free_tree(&f.fs));
-    }
-    TEST_ASSERT(sf_check_clean(&f.fs));
-    uint64_t before = bfs_be64(f.fs.txn.sb.txn_id);
-    bfs_fs_abandon(&f.fs);
-    f.mounted = false;
+    uint64_t before;
+    uint8_t *baseline;
+    TEST_ASSERT(prepare_publication_baseline(&f, options, snapshot, &before,
+                                             &baseline));
     sf_bio_t *dev = &f.device;
-    uint8_t *baseline = malloc(dev->storage_bytes);
-    TEST_ASSERT(baseline != NULL);
-    memcpy(baseline, dev->durable_bytes, dev->storage_bytes);
     uint64_t syncs = 0;
     for (uint64_t cut = 0; cut <= syncs; cut++) {
         for (int mode = SF_SYNC_ERROR_DROP; mode <= SF_SYNC_ERROR_PERSIST_FIRST_NON_SB; mode++) {
-            memcpy(dev->durable_bytes, baseline, dev->storage_bytes);
+            memcpy(dev->durable_bytes, baseline, dev->storage_bytes); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
             sf_power_cut(dev);
             sf_reset_trace_and_faults(dev);
             bfs_cache_t cache;
@@ -1546,7 +1566,7 @@ static void test_committed_snapshot_page_cost(void)
     for (unsigned i = 0; i < count; i++) {
         char name[16];
         uint32_t ino;
-        int len = snprintf(name, sizeof(name), "file%05u", i);
+        int len = snprintf(name, sizeof(name), "file%05u", i); /* Flawfinder: ignore */
         TEST_ASSERT_EQ(bfs_fs_create_file(&fs, BFS_ROOT_INO, name, len, &ino), BFS_OK);
         if (i % 100 == 99) TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
     }

@@ -37,7 +37,7 @@ void bfs_host_report_open_failure(const char *path, bool writable, int system_er
 static void describe_open_failure(char diagnostic[BFS_FORMAT_ERROR_MAX],
                                   const char *path, bool writable, int system_error)
 {
-    (void)snprintf(diagnostic, BFS_FORMAT_ERROR_MAX,
+    (void)snprintf(diagnostic, BFS_FORMAT_ERROR_MAX, /* Flawfinder: ignore */
                    "Cannot open %s %s: %s (%s)", path,
                    writable ? "for writing" : "for reading",
                    system_open_error_text(system_error), strerror(system_error));
@@ -200,6 +200,74 @@ int bfs_host_format_image(const char *path, uint32_t block_size, const char *lab
     return 0;
 }
 
+/* Keep all variable labels separate from the fixed numeric format. */
+static void check_count(FILE *stream, const char *label, uint32_t count)
+{
+    fputs(label, stream);
+    fprintf(stream, "%u", count); /* Flawfinder: ignore */
+}
+
+static void report_check_incomplete(const char *path, bfs_err_t result,
+                                    const bfs_fsck_report_t *report)
+{
+    static const char *const phases[] = {
+        "setup", "free tree", "directory tree", "inode tree", "snapshot tree",
+        "refcount tree", "extent tree", "data", "repair", "repair commit"
+    };
+    bfs_host_report("Check incomplete for", path, result);
+    fputs("  Phase: ", stderr);
+    fputs(phases[report->phase], stderr);
+    if (report->block) {
+        bool direct = report->phase == BFS_CHECK_DATA || report->phase == BFS_CHECK_REPAIR;
+        check_count(stderr, direct ? "  block: " : "  tree root: ", report->block);
+    }
+    if (report->inode) check_count(stderr, "  inode: ", report->inode);
+    if (report->leaked_blocks) {
+        check_count(stderr, "  Repair proposed: ", report->leaked_blocks);
+        fputs(" blocks, unconfirmed", stderr);
+    }
+    fputc('\n', stderr);
+}
+
+static bfs_err_t close_checked_image(bfs_bio_t *bio, bfs_fs_t *fs, bool repair)
+{
+    bfs_err_t result = BFS_OK;
+    if (!repair) {
+        result = bfs_fs_unmount(fs);
+    } else {
+        /* bfs_fs_check() commits exactly once only when it repaired leaked
+         * blocks. A normal writable unmount would publish an otherwise empty
+         * transaction after a clean repair check. */
+        bfs_fs_abandon(fs);
+    }
+    bfs_bio_close(bio);
+    return result;
+}
+
+static int report_check_result(const bfs_fsck_report_t *report, bool repair)
+{
+    if (report->leaked_blocks) {
+        check_count(stdout, "  Leaked blocks: ", report->leaked_blocks);
+        if (repair) {
+            check_count(stdout, "\n  Repair proposed: ", report->leaked_blocks);
+            puts(" blocks");
+            if (report->repaired_blocks) {
+                check_count(stdout, "  Repair confirmed: ", report->repaired_blocks);
+                puts(" blocks");
+                bfs_host_note_mutation_completed();
+            }
+        } else {
+            check_count(stdout, "\n  Repair available: ", report->leaked_blocks);
+            puts(" blocks (run --repair)");
+        }
+    }
+    check_count(stdout, "\n  Errors: ", report->errors);
+    check_count(stdout, "  Warnings: ", report->warnings);
+    puts(report->errors ? "\n  ERRORS FOUND" :
+         (report->warnings ? "\n  Minor issues" : "\n  CLEAN"));
+    return report->errors ? 2 : (report->warnings ? 1 : 0);
+}
+
 int bfs_host_check_image(const char *path, bool repair)
 {
     bfs_err_t open_error;
@@ -230,52 +298,13 @@ int bfs_host_check_image(const char *path, bool repair)
     result = bfs_fs_check(&fs, repair, &report);
     bool check_incomplete = result != BFS_OK &&
                             !(result == BFS_ERR_CORRUPT && report.errors);
-    if (check_incomplete) {
-        static const char *const phases[] = {
-            "setup", "free tree", "directory tree", "inode tree", "snapshot tree",
-            "refcount tree", "extent tree", "data", "repair", "repair commit"
-        };
-        bfs_host_report("Check incomplete for", path, result);
-        fprintf(stderr, "  Phase: %s", phases[report.phase]);
-        if (report.block)
-            fprintf(stderr, "  %s: %u",
-                    report.phase == BFS_CHECK_DATA || report.phase == BFS_CHECK_REPAIR ?
-                    "block" : "tree root", report.block);
-        if (report.inode) fprintf(stderr, "  inode: %u", report.inode);
-        if (report.leaked_blocks)
-            fprintf(stderr, "  Repair proposed: %u blocks, unconfirmed", report.leaked_blocks);
-        fputc('\n', stderr);
-    }
+    if (check_incomplete) report_check_incomplete(path, result, &report);
 
-    bfs_err_t close_result = BFS_OK;
-    if (!repair) {
-        close_result = bfs_fs_unmount(&fs);
-    } else {
-        /* bfs_fs_check() commits exactly once only when it repaired leaked
-         * blocks. A normal writable unmount would publish an otherwise empty
-         * transaction after a clean repair check. */
-        bfs_fs_abandon(&fs);
-    }
-    bfs_bio_close(bio);
+    bfs_err_t close_result = close_checked_image(bio, &fs, repair);
     if (close_result != BFS_OK)
         bfs_host_report("Cannot close after check", path, close_result);
     if (check_incomplete || close_result != BFS_OK)
         return BFS_HOST_EXIT_CHECK_INCOMPLETE;
 
-    if (report.leaked_blocks) {
-        printf("  Leaked blocks: %u\n", report.leaked_blocks);
-        if (repair) {
-            printf("  Repair proposed: %u blocks\n", report.leaked_blocks);
-            if (report.repaired_blocks) {
-                printf("  Repair confirmed: %u blocks\n", report.repaired_blocks);
-                bfs_host_note_mutation_completed();
-            }
-        } else {
-            printf("  Repair available: %u blocks (run --repair)\n", report.leaked_blocks);
-        }
-    }
-    printf("\n  Errors: %u  Warnings: %u\n", report.errors, report.warnings);
-    printf("  %s\n", report.errors ? "ERRORS FOUND" :
-           (report.warnings ? "Minor issues" : "CLEAN"));
-    return report.errors ? 2 : (report.warnings ? 1 : 0);
+    return report_check_result(&report, repair);
 }

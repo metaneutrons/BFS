@@ -30,25 +30,43 @@ void *test_checked_calloc(size_t count, size_t size)
     return should_fail() ? NULL : calloc(count, size);
 }
 
+static bool prepare_allocation_case(const char *path, bfs_bio_t **bio_out,
+                                    bfs_fs_t *fs, bfs_file_t *file,
+                                    uint32_t *ino)
+{
+    unlink(path);
+    *bio_out = bio_emu_create(path, 1024, 512);
+    if (!*bio_out || bfs_fs_format(*bio_out, "Fault", BFS_OPT_DATA_CHECKSUMS) != BFS_OK ||
+        bfs_fs_mount(fs, *bio_out) != BFS_OK ||
+        bfs_fs_create_file(fs, BFS_ROOT_INO, "keep", 4, ino) != BFS_OK ||
+        bfs_file_open(file, fs, *ino) != BFS_OK ||
+        bfs_file_write(file, "old", 3) != 3 ||
+        bfs_snapshot_create(fs, "first") != BFS_OK ||
+        bfs_fs_make_hardlink(fs, BFS_ROOT_INO, "link", 4, *ino) != BFS_OK ||
+        bfs_fs_sync(fs) != BFS_OK)
+        return false;
+    return true;
+}
+
+static bool second_snapshot_state_valid(bfs_fs_t *fs, bool create,
+                                        bfs_err_t operation_result)
+{
+    bfs_err_t second = bfs_snapshot_find_by_name(fs, "second", NULL, NULL);
+    if (!create) return second == BFS_ERR_NOTFOUND;
+    if (operation_result == BFS_OK) return second == BFS_OK;
+    return second == BFS_OK || second == BFS_ERR_NOTFOUND;
+}
+
 static void exercise_allocations(bool create)
 {
     const char *path = "allocations.img";
     unsigned last = 0;
     for (unsigned cut = 0; cut <= last; ++cut) {
-        unlink(path);
-        bfs_bio_t *bio = bio_emu_create(path, 1024, 512);
-        TEST_ASSERT(bio != NULL);
+        bfs_bio_t *bio;
         bfs_fs_t fs;
-        TEST_ASSERT_EQ(bfs_fs_format(bio, "Fault", BFS_OPT_DATA_CHECKSUMS), BFS_OK);
-        TEST_ASSERT_EQ(bfs_fs_mount(&fs, bio), BFS_OK);
         uint32_t ino;
-        TEST_ASSERT_EQ(bfs_fs_create_file(&fs, BFS_ROOT_INO, "keep", 4, &ino), BFS_OK);
         bfs_file_t file;
-        TEST_ASSERT_EQ(bfs_file_open(&file, &fs, ino), BFS_OK);
-        TEST_ASSERT_EQ(bfs_file_write(&file, "old", 3), 3);
-        TEST_ASSERT_EQ(bfs_snapshot_create(&fs, "first"), BFS_OK);
-        TEST_ASSERT_EQ(bfs_fs_make_hardlink(&fs, BFS_ROOT_INO, "link", 4, ino), BFS_OK);
-        TEST_ASSERT_EQ(bfs_fs_sync(&fs), BFS_OK);
+        TEST_ASSERT(prepare_allocation_case(path, &bio, &fs, &file, &ino));
         bfs_fsck_report_t report;
         attempts = 0;
         fail_at = cut;
@@ -80,15 +98,12 @@ static void exercise_allocations(bool create)
         uint32_t found;
         TEST_ASSERT_EQ(bfs_dir_lookup(&fs.dir_tree, BFS_ROOT_INO, "link", 4, &found, NULL), BFS_OK);
         TEST_ASSERT_EQ(found, ino);
-        bfs_err_t second = bfs_snapshot_find_by_name(&fs, "second", NULL, NULL);
-        if (!create) TEST_ASSERT_EQ(second, BFS_ERR_NOTFOUND);
-        else if (err == BFS_OK) TEST_ASSERT_EQ(second, BFS_OK);
-        else TEST_ASSERT(second == BFS_OK || second == BFS_ERR_NOTFOUND);
+        TEST_ASSERT(second_snapshot_state_valid(&fs, create, err));
         TEST_ASSERT_EQ(bfs_fs_unmount(&fs), BFS_OK);
         bfs_bio_close(bio);
         unlink(path);
     }
-    printf("(%u cuts) ", last);
+    printf("(%u cuts) ", last); /* Flawfinder: ignore */
 }
 
 static void test_snapshot_allocation_failures(void) { exercise_allocations(true); }

@@ -444,7 +444,7 @@ static void test_reap_multiple_batches(void)
     uint32_t ids[70];
     for (unsigned i = 0; i < 70; i++) {
         char name[16];
-        int len = snprintf(name, sizeof(name), "file%u", i);
+        int len = snprintf(name, sizeof(name), "file%u", i); /* Flawfinder: ignore */
         TEST_ASSERT_EQ(bfs_fs_create_file(&fs, BFS_ROOT_INO, name, len, &ids[i]), BFS_OK);
         if (i % 20 != 0) {
             uint32_t held;

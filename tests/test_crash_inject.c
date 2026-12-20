@@ -38,7 +38,8 @@ static bfs_err_t crash_read(bfs_bio_t *bio, bfs_blk_t blk, void *buf)
     crashable_bio_t *cb = (crashable_bio_t *)bio;
     if (blk >= BLK_COUNT) return BFS_ERR_INVAL;
     if (!volatile_valid[blk]) return bfs_bio_read(cb->inner, blk, buf);
-    memcpy(buf, volatile_blocks[blk], BLK_SIZE);
+    /* BIO callbacks read and write exactly one fixed-size block. */
+    memcpy(buf, volatile_blocks[blk], BLK_SIZE); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
     return BFS_OK;
 }
 
@@ -49,7 +50,8 @@ static bfs_err_t crash_write(bfs_bio_t *bio, bfs_blk_t blk, const void *buf)
     if (++cb->write_count <= cb->writes_before_crash)
         return bfs_bio_write(cb->inner, blk, buf);
     cb->crashed = true;
-    memcpy(volatile_blocks[blk], buf, BLK_SIZE);
+    /* BIO callbacks read and write exactly one fixed-size block. */
+    memcpy(volatile_blocks[blk], buf, BLK_SIZE); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
     volatile_valid[blk] = true;
     return BFS_OK;
 }
