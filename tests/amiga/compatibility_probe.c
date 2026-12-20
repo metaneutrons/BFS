@@ -46,12 +46,25 @@ static BOOL check_reply_ownership(struct MsgPort *port)
               request.sp_Pkt.dp_Res2 == ERROR_BAD_NUMBER;
     request.sp_Pkt.dp_Res1 = 123;
     request.sp_Pkt.dp_Res2 = 456;
+    volatile LONG *res1 = &request.sp_Pkt.dp_Res1;
+    volatile LONG *res2 = &request.sp_Pkt.dp_Res2;
     LONG minimum = DoPkt(port, BFS_ACTION_CHECK_MINIMUM, 0, 0, 0, 0, 0);
-    if (minimum <= 0 || GetMsg(reply) || request.sp_Pkt.dp_Res1 != 123 ||
-        request.sp_Pkt.dp_Res2 != 456) ok = FALSE;
+    if (minimum <= 0 || GetMsg(reply) || *res1 != 123 || *res2 != 456) ok = FALSE;
+    volatile ULONG *reply_words = words;
     for (unsigned i = 0; i < BFS_CHECK_REPORT_WORDS; ++i)
-        if (words[i] != 0x55555555UL) ok = FALSE;
+        if (reply_words[i] != 0x55555555UL) ok = FALSE;
     DeleteMsgPort(reply);
+    return ok;
+}
+
+static BOOL write_diagnosis(const char *message)
+{
+    BPTR diagnosis = Open("SYS:diagnosis.txt", MODE_NEWFILE);
+    if (!diagnosis) return FALSE;
+    LONG length = 0;
+    while (length < BFS_FORMAT_ERROR_MAX && message[length]) length++;
+    BOOL ok = Write(diagnosis, (APTR)message, length) == length;
+    if (!Close(diagnosis)) ok = FALSE;
     return ok;
 }
 
@@ -81,14 +94,7 @@ static BOOL check_format(LONG expected, LONG supported)
             version_text(needle, "supports version ", supported, ".");
             ok = ok && strstr(message, needle);
         }
-        BPTR diagnosis = Open("SYS:diagnosis.txt", MODE_NEWFILE);
-        if (!diagnosis) ok = FALSE;
-        else {
-            LONG length = 0;
-            while (length < (LONG)sizeof(message) && message[length]) length++;
-            if (Write(diagnosis, message, length) != length) ok = FALSE;
-            if (!Close(diagnosis)) ok = FALSE;
-        }
+        if (!write_diagnosis(message)) ok = FALSE;
         /* Refuse both ordinary access and explicit format without a requester. */
         BPTR file = Open("DH1:must-not-exist", MODE_NEWFILE);
         if (file) { Close(file); ok = FALSE; }

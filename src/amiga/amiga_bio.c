@@ -61,6 +61,65 @@ static uint64_t partition_size_bytes(const amiga_bio_t *ab)
     return ab->total_sectors * (uint64_t)ab->sector_size;
 }
 
+static bfs_err_t amiga_transfer_offset(const amiga_bio_t *ab,
+                                       uint64_t relative_byte_off,
+                                       uint32_t length, uint64_t *byte_off_out)
+{
+    uint64_t partition_bytes = partition_size_bytes(ab);
+    if (relative_byte_off > partition_bytes ||
+        length > partition_bytes - relative_byte_off ||
+        relative_byte_off > UINT64_MAX - ab->partition_start_byte)
+        return BFS_ERR_INVAL;
+
+    uint64_t byte_off = ab->partition_start_byte + relative_byte_off;
+    uint64_t io_end = byte_off + length;
+    uint64_t part_end = ab->partition_start_byte + partition_bytes;
+    if (io_end < byte_off || part_end < ab->partition_start_byte ||
+        io_end > part_end ||
+        (ab->access_mode == ACCESS_STD && io_end > (1ULL << 32)))
+        return BFS_ERR_INVAL;
+
+    *byte_off_out = byte_off;
+    return BFS_OK;
+}
+
+static inline LONG amiga_do_transfer(amiga_bio_t *ab, struct IOExtTD *req,
+                                     bool write, UBYTE *data,
+                                     uint32_t length, uint64_t byte_off)
+{
+    if (write)
+        req->iotd_Req.io_Command = (ab->access_mode == ACCESS_NSD) ? NSCMD_TD_WRITE64 :
+                                   (ab->access_mode == ACCESS_TD64) ? TD_WRITE64 : CMD_WRITE;
+    else
+        req->iotd_Req.io_Command = (ab->access_mode == ACCESS_NSD) ? NSCMD_TD_READ64 :
+                                   (ab->access_mode == ACCESS_TD64) ? TD_READ64 : CMD_READ;
+    req->iotd_Req.io_Data = data;
+    req->iotd_Req.io_Length = length;
+    req->iotd_Req.io_Offset = (ULONG)byte_off;
+    /* For 64-bit modes, upper 32 bits go into io_Actual. */
+    if (ab->access_mode != ACCESS_STD)
+        req->iotd_Req.io_Actual = (ULONG)(byte_off >> 32);
+
+#ifdef BFS_PERF_PROBE
+    BOOL data_io = bfs_perf_probe_data_depth != 0;
+    if (write) {
+        bfs_perf_probe_counters.bio_write_calls++;
+        if (data_io) bfs_perf_probe_counters.data_write_calls++;
+    } else {
+        bfs_perf_probe_counters.bio_read_calls++;
+        if (data_io) bfs_perf_probe_counters.data_read_calls++;
+    }
+    struct EClockVal started = {0};
+    bfs_perf_probe_begin(&started);
+#endif
+    LONG io_error = DoIO((struct IORequest *)req);
+#ifdef BFS_PERF_PROBE
+    bfs_perf_probe_end(write ? BFS_PERF_IO_WRITE : BFS_PERF_IO_READ,
+                       data_io, &started);
+#endif
+    return io_error;
+}
+
 /* Execute a block-relative byte range, splitting it into sector-aligned
  * requests that respect both MaxTransfer and the DMA mask. */
 static bfs_err_t amiga_transfer_range(amiga_bio_t *ab, bool write,
@@ -80,19 +139,10 @@ static bfs_err_t amiga_transfer_range(amiga_bio_t *ab, bool write,
         !bfs_amiga_dma_span_valid((bfs_amiga_dma_addr_t)data, length))
         return BFS_ERR_INVAL;
 
-    uint64_t partition_bytes = partition_size_bytes(ab);
-    if (relative_byte_off > partition_bytes ||
-        length > partition_bytes - relative_byte_off)
-        return BFS_ERR_INVAL;
-    if (relative_byte_off > UINT64_MAX - ab->partition_start_byte)
-        return BFS_ERR_INVAL;
-    uint64_t byte_off = ab->partition_start_byte + relative_byte_off;
-    uint64_t io_end = byte_off + length;
-    uint64_t part_end = ab->partition_start_byte + partition_bytes;
-    if (io_end < byte_off || part_end < ab->partition_start_byte ||
-        io_end > part_end ||
-        (ab->access_mode == ACCESS_STD && io_end > (1ULL << 32)))
-        return BFS_ERR_INVAL;
+    uint64_t byte_off;
+    bfs_err_t offset_err = amiga_transfer_offset(ab, relative_byte_off,
+                                                  length, &byte_off);
+    if (offset_err != BFS_OK) return offset_err;
 
     while (completed < length) {
         uint32_t remaining = length - completed;
@@ -109,37 +159,8 @@ static bfs_err_t amiga_transfer_range(amiga_bio_t *ab, bool write,
 
         uint64_t request_byte_off = byte_off + completed;
 
-        if (write)
-            req->iotd_Req.io_Command = (ab->access_mode == ACCESS_NSD) ? NSCMD_TD_WRITE64 :
-                                       (ab->access_mode == ACCESS_TD64) ? TD_WRITE64 : CMD_WRITE;
-        else
-            req->iotd_Req.io_Command = (ab->access_mode == ACCESS_NSD) ? NSCMD_TD_READ64 :
-                                       (ab->access_mode == ACCESS_TD64) ? TD_READ64 : CMD_READ;
-        req->iotd_Req.io_Data = request_data;
-        req->iotd_Req.io_Length = request_length;
-        req->iotd_Req.io_Offset = (ULONG)request_byte_off;
-
-        /* For 64-bit modes, upper 32 bits go into io_Actual. */
-        if (ab->access_mode != ACCESS_STD)
-            req->iotd_Req.io_Actual = (ULONG)(request_byte_off >> 32);
-
-#ifdef BFS_PERF_PROBE
-        BOOL data_io = bfs_perf_probe_data_depth != 0;
-        if (write) {
-            bfs_perf_probe_counters.bio_write_calls++;
-            if (data_io) bfs_perf_probe_counters.data_write_calls++;
-        } else {
-            bfs_perf_probe_counters.bio_read_calls++;
-            if (data_io) bfs_perf_probe_counters.data_read_calls++;
-        }
-        struct EClockVal started = {0};
-        bfs_perf_probe_begin(&started);
-#endif
-        LONG io_error = DoIO((struct IORequest *)req);
-#ifdef BFS_PERF_PROBE
-        bfs_perf_probe_end(write ? BFS_PERF_IO_WRITE : BFS_PERF_IO_READ,
-                           data_io, &started);
-#endif
+        LONG io_error = amiga_do_transfer(ab, req, write, request_data,
+                                          request_length, request_byte_off);
         if (io_error || req->iotd_Req.io_Actual != request_length) {
             if (transferred) *transferred = completed;
             return BFS_ERR_IO;
@@ -368,51 +389,63 @@ static UWORD detect_access_mode(struct IOExtTD *req)
     return ACCESS_STD;
 }
 
+static bfs_err_t amiga_geometry_from_env(amiga_bio_t *ab, const struct DosEnvec *env)
+{
+    if (env->de_TableSize < DE_NUMBUFFERS ||
+        env->de_SizeBlock < 128 || env->de_SizeBlock > BFS_MAX_BLOCK_SIZE / 4u ||
+        (env->de_SizeBlock & (env->de_SizeBlock - 1u)) != 0 ||
+        !env->de_Surfaces || !env->de_BlocksPerTrack ||
+        env->de_HighCyl < env->de_LowCyl)
+        return BFS_ERR_INVAL;
+
+    uint32_t sector_size = (uint32_t)env->de_SizeBlock << 2;
+    uint32_t max_transfer = env->de_TableSize >= DE_MAXTRANSFER && env->de_MaxTransfer
+                                ? env->de_MaxTransfer : 0x1FE00;
+    bool mask_present = env->de_TableSize >= DE_MASK;
+    bfs_amiga_dma_addr_t mask = mask_present ? env->de_Mask : 0;
+    if (max_transfer < sector_size ||
+        !bfs_amiga_dma_mask_valid(mask_present, mask))
+        return BFS_ERR_INVAL;
+
+    uint64_t sectors_per_cyl = (uint64_t)env->de_Surfaces *
+                               (uint64_t)env->de_BlocksPerTrack;
+    if (sectors_per_cyl > UINT64_MAX / sector_size)
+        return BFS_ERR_INVAL;
+    uint64_t cylinder_bytes = sectors_per_cyl * sector_size;
+    if ((uint64_t)env->de_HighCyl + 1u > UINT64_MAX / cylinder_bytes)
+        return BFS_ERR_INVAL;
+
+    /* Commit the geometry only after all validation has succeeded. */
+    ab->total_sectors = ((uint64_t)env->de_HighCyl -
+                         (uint64_t)env->de_LowCyl + 1u) * sectors_per_cyl;
+    ab->partition_start_byte = (uint64_t)env->de_LowCyl * cylinder_bytes;
+    ab->sector_size = sector_size;
+    ab->max_transfer = max_transfer;
+    ab->mask_present = mask_present;
+    ab->mask = mask;
+    return BFS_OK;
+}
+
 /* ── Public API ────────────────────────────────────────────── */
 
 bfs_err_t bfs_amiga_bio_init(amiga_bio_t *ab, struct IOExtTD *request,
                         struct MsgPort *port, struct DosEnvec *env,
                         bool removable)
 {
-    if (!ab || !request || !port || !env || env->de_TableSize < DE_NUMBUFFERS ||
-        env->de_SizeBlock < 128 || env->de_SizeBlock > BFS_MAX_BLOCK_SIZE / 4u ||
-        (env->de_SizeBlock & (env->de_SizeBlock - 1u)) != 0 ||
-        !env->de_Surfaces || !env->de_BlocksPerTrack ||
-        env->de_HighCyl < env->de_LowCyl)
+    if (!ab || !request || !port || !env)
         return BFS_ERR_INVAL;
-    /* Calculate geometry from MountList environment vector */
-    uint32_t sector_size = (uint32_t)env->de_SizeBlock << 2;
-    uint32_t max_transfer = env->de_TableSize >= DE_MAXTRANSFER && env->de_MaxTransfer
-                               ? env->de_MaxTransfer : 0x1FE00;
-    bool mask_present = env->de_TableSize >= DE_MASK;
-    bfs_amiga_dma_addr_t mask = mask_present ? env->de_Mask : 0;
-    if (max_transfer < sector_size ||
-        !bfs_amiga_dma_mask_valid(mask_present, mask))
-        return BFS_ERR_INVAL;
-    uint64_t sectors_per_cyl = (uint64_t)env->de_Surfaces * (uint64_t)env->de_BlocksPerTrack;
-    if (sectors_per_cyl > UINT64_MAX / sector_size)
-        return BFS_ERR_INVAL;
-    uint64_t cylinder_bytes = sectors_per_cyl * sector_size;
-    if ((uint64_t)env->de_HighCyl + 1u > UINT64_MAX / cylinder_bytes)
-        return BFS_ERR_INVAL;
-    uint64_t total_sectors = ((uint64_t)env->de_HighCyl - (uint64_t)env->de_LowCyl + 1) * sectors_per_cyl;
-    uint64_t start_sector = (uint64_t)env->de_LowCyl * sectors_per_cyl;
+    bfs_err_t geometry_err = amiga_geometry_from_env(ab, env);
+    if (geometry_err != BFS_OK) return geometry_err;
 
     ab->base.ops = &amiga_bio_ops;
-    ab->base.block_size = sector_size; /* initial block size = sector size */
+    ab->base.block_size = ab->sector_size;
     ab->dma_block_size = 0;
     /* Unrepresentable sector geometry stays inactive until filesystem probing. */
-    ab->base.block_count = (total_sectors > UINT32_MAX) ? 0 : (bfs_blk_t)total_sectors;
+    ab->base.block_count = ab->total_sectors > UINT32_MAX ? 0 : (bfs_blk_t)ab->total_sectors;
     ab->request = request;
     ab->port = port;
-    ab->partition_start_byte = start_sector * sector_size;
-    ab->sector_size = sector_size;
-    ab->total_sectors = total_sectors;
     ab->removable = removable;
     ab->read_only = false;
-    ab->max_transfer = max_transfer;
-    ab->mask = mask;
-    ab->mask_present = mask_present;
     ab->buf_mem_type = env->de_TableSize >= DE_BUFMEMTYPE ? env->de_BufMemType
                                                           : MEMF_PUBLIC;
     ab->bounce = NULL;

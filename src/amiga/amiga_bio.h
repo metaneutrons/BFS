@@ -20,6 +20,7 @@ typedef struct amiga_bio {
     uint64_t total_sectors;
     UWORD access_mode;
     /* Set after successful probing to avoid division in ordinary block I/O. */
+    // cppcheck-suppress unusedStructMember
     uint32_t dma_block_size;
     /* Accessed by the write path in amiga_bio.c. */
     // cppcheck-suppress unusedStructMember
@@ -33,6 +34,7 @@ typedef struct amiga_bio {
     ULONG max_transfer;
     // cppcheck-suppress unusedStructMember
     bfs_amiga_addr_t mask;
+    // cppcheck-suppress unusedStructMember
     bool mask_present;
     // cppcheck-suppress unusedStructMember
     ULONG buf_mem_type;
@@ -41,6 +43,7 @@ typedef struct amiga_bio {
     UBYTE *bounce;
     // cppcheck-suppress unusedStructMember
     ULONG bounce_size;
+    // cppcheck-suppress unusedStructMember
     UBYTE *bounce_allocation;
     ULONG bounce_allocation_size;
 } amiga_bio_t;

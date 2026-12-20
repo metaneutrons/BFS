@@ -7,6 +7,7 @@ enum { DE_NUMBUFFERS = 11, DE_BUFMEMTYPE, DE_MAXTRANSFER, DE_MASK };
 struct DosEnvec {
     ULONG de_TableSize, de_SizeBlock, de_Surfaces, de_BlocksPerTrack;
     ULONG de_LowCyl, de_HighCyl, de_BufMemType, de_MaxTransfer;
+    // cppcheck-suppress unusedStructMember
     uintptr_t de_Mask;
 };
 #endif

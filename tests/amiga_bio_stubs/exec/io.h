@@ -9,6 +9,7 @@
 struct IORequest {
     UWORD io_Command;
     LONG io_Error;
+    // cppcheck-suppress unusedStructMember
     void *io_Data;
     ULONG io_Length, io_Offset, io_Actual;
 };

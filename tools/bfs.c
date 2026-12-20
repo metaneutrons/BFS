@@ -160,6 +160,49 @@ int bfs_info_command(const char *drive)
     return 0;
 }
 
+static int dispatch_command(const char *command, const char *first,
+                            const char *second, const char *third,
+                            const char *fourth)
+{
+    if (bfs_equal_nocase(command, "format")) {
+        if (!first || !second || fourth || (third && !bfs_equal_nocase(third, "force"))) {
+            usage();
+            return 10;
+        }
+        return bfs_format_command(first, second, third != NULL);
+    }
+    if (bfs_equal_nocase(command, "snapshot")) {
+        if (!first || !second) {
+            usage();
+            return 10;
+        }
+        return bfs_snapshot_command(first, second, third, fourth);
+    }
+    if (bfs_equal_nocase(command, "info")) {
+        if (!first || second || third || fourth) {
+            usage();
+            return 10;
+        }
+        return bfs_info_command(first);
+    }
+    if (bfs_equal_nocase(command, "commit")) {
+        if (!first || third || fourth) {
+            usage();
+            return 10;
+        }
+        return bfs_commit_command(first, second);
+    }
+    if (bfs_equal_nocase(command, "check")) {
+        if (!first || second || third || fourth) {
+            usage();
+            return 10;
+        }
+        return bfs_check_command(first);
+    }
+    usage();
+    return 10;
+}
+
 int main(void)
 {
     struct Process *process = (struct Process *)FindTask(NULL);
@@ -188,45 +231,7 @@ int main(void)
     second = (const char *)arguments[2];
     third = (const char *)arguments[3];
     fourth = (const char *)arguments[4];
-    if (bfs_equal_nocase(command, "format")) {
-        if (!first || !second || fourth || (third && !bfs_equal_nocase(third, "force"))) {
-            usage();
-            result = 10;
-        } else {
-            result = bfs_format_command(first, second, third != NULL);
-        }
-    } else if (bfs_equal_nocase(command, "snapshot")) {
-        if (!first || !second) {
-            usage();
-            result = 10;
-        } else {
-            result = bfs_snapshot_command(first, second, third, fourth);
-        }
-    } else if (bfs_equal_nocase(command, "info")) {
-        if (!first || second || third || fourth) {
-            usage();
-            result = 10;
-        } else {
-            result = bfs_info_command(first);
-        }
-    } else if (bfs_equal_nocase(command, "commit")) {
-        if (!first || third || fourth) {
-            usage();
-            result = 10;
-        } else {
-            result = bfs_commit_command(first, second);
-        }
-    } else if (bfs_equal_nocase(command, "check")) {
-        if (!first || second || third || fourth) {
-            usage();
-            result = 10;
-        } else {
-            result = bfs_check_command(first);
-        }
-    } else {
-        usage();
-        result = 10;
-    }
+    result = dispatch_command(command, first, second, third, fourth);
 
     FreeArgs(rdargs);
     process->pr_WindowPtr = old_window;

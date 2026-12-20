@@ -32,18 +32,29 @@ void FreeMem(void *memory, ULONG size)
 LONG DoIO(struct IORequest *req)
 {
     ++calls;
-    unsigned char *base = expected ? expected + bytes : device.bounce + (bytes % 4096);
+    if (bytes > sizeof(media)) {
+        invalid = true;
+        return -1;
+    }
+    size_t buffer_offset = expected ? bytes : bytes % 4096;
+    size_t buffer_remaining = expected ? sizeof(media) - buffer_offset
+                                       : 4096 - buffer_offset;
+    unsigned char *base = expected ? expected + buffer_offset
+                                   : device.bounce + buffer_offset;
     if (req->io_Data != base || req->io_Offset != 8192 + bytes ||
         req->io_Length == 0 || req->io_Length > device.max_transfer ||
         req->io_Length % 512 || req->io_Length > sizeof(media) - bytes ||
+        req->io_Length > buffer_remaining ||
         (device.mask_present && ((uintptr_t)base & ~device.mask))) {
         invalid = true;
         return -1;
     }
     req->io_Actual = req->io_Length;
     if (fail_at == calls) { --req->io_Actual; return 0; }
-    if (req->io_Command == CMD_WRITE) memcpy(media + bytes, base, req->io_Length);
-    else if (req->io_Command == CMD_READ) memcpy(base, media + bytes, req->io_Length);
+    if (req->io_Command == CMD_WRITE)
+        memcpy(media + bytes, base, req->io_Length); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
+    else if (req->io_Command == CMD_READ)
+        memcpy(base, media + bytes, req->io_Length); /* Flawfinder: ignore */ // nosemgrep: c_buffer_rule-memcpy-CopyMemory
     else return -1;
     bytes += req->io_Length;
     return 0;

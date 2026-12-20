@@ -7,5 +7,8 @@ typedef uint8_t UBYTE;
 typedef uint16_t UWORD;
 typedef uint32_t ULONG;
 typedef int32_t LONG;
-struct MsgPort { int unused; };
+struct MsgPort {
+    // cppcheck-suppress unusedStructMember
+    int unused;
+};
 #endif
