@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Run the BFS integration test on native AROS x86_64 in QEMU.
 
-Boot an upstream AROS CD with a temporary BFS disk on the first AHCI port.
+Boot an upstream AROS CD with a temporary BFS disk on the first AHCI or IDE port.
 The guest mirrors the test log to COM1 for the same checks as FS-UAE.
+With --image the disk is a copy of a prepared image. --blkdebug makes QEMU
+inject device errors, --write-log records every write and flush of the disk.
 """
 import argparse
 import hashlib
+import json
 import re
 import shutil
 import subprocess  # nosec B404
@@ -25,22 +28,24 @@ DONE_PREFIX = "BFS-DONE\t"
 SMP_PREFIX = re.compile(rb"^[0-9a-fA-F]+ 0x[0-9a-fA-F]+ \| [0-9]+ \| ")
 DISK_MIB = 32
 SECTORS_PER_TRACK = 32
+# The QEMU machine whose disk controller each AROS device drives.
+MACHINES = {"ahci": "q35", "ata": "pc"}
 
-MOUNTLIST = f"""FileSystem = L:bfshandler
+MOUNTLIST = """FileSystem = L:bfshandler
 Stacksize = 65536
 Priority  = 5
 GlobVec   = -1
-Device    = ahci.device
+Device    = {device}.device
 Unit      = 0
 Surfaces  = 1
-BlocksPerTrack = {SECTORS_PER_TRACK}
+BlocksPerTrack = {sectors_per_track}
 BlockSize = 512
 LowCyl    = 0
-HighCyl   = {DISK_MIB * 2048 // SECTORS_PER_TRACK - 1}
+HighCyl   = {high_cylinder}
 Buffers   = 50
 BufMemType = 0
 DosType   = 0x42465300
-Control   = "LONGNAMES"
+Control   = "{control}"
 Activate  = 1
 """
 
@@ -55,6 +60,15 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def mountlist(disk, controller, control):
+    track = SECTORS_PER_TRACK * 512
+    size = disk.stat().st_size
+    if not size or size % track:
+        raise ValueError(f"{disk}: the size is not a multiple of {track} bytes")
+    return MOUNTLIST.format(device=controller, sectors_per_track=SECTORS_PER_TRACK,
+                            high_cylinder=size // track - 1, control=control)
+
+
 def user_startup(profile, filter_name):
     # BFS0: is mounted with LONGNAMES; the FS-UAE suite covers the default.
     arguments = ["BFS0:", "SERIAL", "LONGNAMES"]
@@ -67,22 +81,22 @@ def user_startup(profile, filter_name):
            f"C:bfs-test {' '.join(arguments)}\n"
 
 
-def build_iso(base_iso, handler, test_binary, run_dir, profile, filter_name):
+def build_iso(args, run_dir, disk):
     staging = run_dir / "staging"
     staging.mkdir()
     # The CD file system takes the protection bits from the Rock Ridge
     # modes; without the execute bits AROS refuses to run the program.
-    for source, name in ((handler, "bfshandler"), (test_binary, "bfs-test")):
+    for source, name in ((args.handler, "bfshandler"), (args.test_binary, "bfs-test")):
         shutil.copyfile(source, staging / name)
         (staging / name).chmod(0o755)
-    (staging / "BFS0").write_text(MOUNTLIST, encoding="ascii")
-    (staging / "User-Startup").write_text(user_startup(profile, filter_name), encoding="ascii")
+    (staging / "BFS0").write_text(mountlist(disk, args.controller, args.control), encoding="ascii")
+    (staging / "User-Startup").write_text(user_startup(args.profile, args.filter), encoding="ascii")
     iso = run_dir / "bfs-test.iso"
     maps = ["-map", staging / "bfshandler", "/L/bfshandler",
             "-map", staging / "bfs-test", "/C/bfs-test",
             "-map", staging / "BFS0", "/Devs/DOSDrivers/BFS0",
             "-map", staging / "User-Startup", "/S/User-Startup"]
-    remaster(run_checked, base_iso, iso, staging, maps, serial=True)
+    remaster(run_checked, args.iso, iso, staging, maps, serial=True)
     return iso
 
 
@@ -94,13 +108,16 @@ def guest_lines(data):
             yield line.decode("ascii")
 
 
-def wait_for_completion(command, serial, log, timeout):
+def wait_for_completion(command, serial, log, timeout, monitor=""):
+    """Start QEMU, pass it the monitor commands and wait for the guest's completion record."""
     deadline = time.monotonic() + timeout
     with log.open("wb") as output:
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args, python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,  # nosec B603
-                                   shell=False, start_new_session=True)
+                                   stdin=subprocess.PIPE, shell=False, start_new_session=True)
         try:
+            process.stdin.write(monitor.encode("ascii"))
+            process.stdin.flush()
             while True:
                 if serial.exists() and any(line.startswith(DONE_PREFIX)
                                            for line in guest_lines(serial.read_bytes())):
@@ -129,17 +146,83 @@ def extract_result(serial, result):
         result.with_name(result.name + ".done").write_bytes(f"{done}\n".encode("ascii"))
 
 
+def prepare_disk(args, run_dir):
+    disk = run_dir / "bfs.img"
+    if args.image:
+        shutil.copyfile(args.image, disk)
+        return disk
+    with disk.open("wb") as image:
+        image.truncate(DISK_MIB * 1024 * 1024)
+    run_checked([args.bfs, "format", disk, "--label", "BFSTest", "--block-size", "4096"],
+                stdout=subprocess.DEVNULL)
+    return disk
+
+
+def block_device(disk, blkdebug, write_log):
+    """The QEMU block graph of the BFS disk: the image, below a fault or log filter."""
+    node = {"driver": "file", "filename": str(disk)}
+    if blkdebug:
+        node = {"driver": "blkdebug", "image": node, **blkdebug}
+    if write_log:
+        write_log.write_bytes(b"")
+        # The log's superblock counts the entries; keep it current, QEMU is killed.
+        node = {"driver": "blklogwrites", "file": node, "log-super-update-interval": 1,
+                "log": {"driver": "file", "filename": str(write_log)}}
+    return {"driver": "raw", "node-name": "bfsdisk", "file": node}
+
+
+def qemu_command(args, disk, iso, serial):
+    device = block_device(disk, args.blkdebug, args.write_log)
+    # With monitor commands the machine starts stopped; the last command continues it.
+    monitor = ["-S", "-monitor", "stdio"] if args.monitor else ["-monitor", "none"]
+    return [shutil.which("qemu-system-x86_64"), "-machine", MACHINES[args.controller],
+            "-cpu", "qemu64",
+            "-smp", str(args.cpus), "-m", str(args.memory),
+            "-blockdev", json.dumps(device), "-device", "ide-hd,id=bfsdrive,drive=bfsdisk,bus=ide.0",
+            "-cdrom", str(iso), "-boot", "d",
+            "-serial", f"file:{serial}", "-display", "none",
+            *monitor, "-no-reboot"]
+
+
+def run_guest(args):
+    """Boot once and check the guest's result; return the evidence directory."""
+    runtime = ROOT / "build/emulator"
+    runtime.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix="run.aros-", dir=runtime))
+    print(f"AROS x86_64 evidence directory: {run_dir}", flush=True)
+    names = test_inventory(ROOT / "tools/bfs-test-cases.def", args.filter)
+    for path in (args.iso, args.handler, args.test_binary):
+        print(f"{digest(path)}  {path}", flush=True)
+    disk = prepare_disk(args, run_dir)
+    iso = build_iso(args, run_dir, disk)
+    serial, result = run_dir / "serial.log", run_dir / "bfs-test.result"
+    try:
+        wait_for_completion(qemu_command(args, disk, iso, serial), serial,
+                            run_dir / "qemu.log", args.timeout, args.monitor)
+        extract_result(serial, result)
+        print(verify_result(result, args.profile, names), end="")
+    except (OSError, UnicodeError, ValueError):
+        if serial.is_file():
+            print(f"--- {serial} (tail) ---", file=sys.stderr)
+            print(serial.read_bytes()[-8192:].decode("ascii", errors="replace"), file=sys.stderr)
+        raise
+    finally:
+        iso.unlink(missing_ok=True)
+    print(f"AROS x86_64 integration test passed ({len(names)} checks).", flush=True)
+    return run_dir
+
+
 def check_inputs(parser, args):
     for tool in ("qemu-system-x86_64", "xorriso"):
         if not shutil.which(tool):
             parser.error(f"{tool} is required")
-    for path in (args.iso, args.handler, args.test_binary, args.bfs):
-        if not path.is_file():
+    for path in (args.iso, args.handler, args.test_binary, args.bfs, args.image):
+        if path and not path.is_file():
             parser.error(f"not found: {path}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def build_parser(description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--iso", type=Path, required=True)
     parser.add_argument("--handler", type=Path, required=True)
     parser.add_argument("--test-binary", type=Path, required=True)
@@ -148,42 +231,24 @@ def main():
     parser.add_argument("--filter", default="")
     parser.add_argument("--timeout", type=int, default=3600)
     parser.add_argument("--memory", type=int, default=512)
+    parser.add_argument("--cpus", type=int, default=1, help="more than one needs an SMP ISO")
+    parser.add_argument("--controller", choices=sorted(MACHINES), default="ahci")
+    parser.add_argument("--control", default="LONGNAMES", help="Control entry of the mountlist")
+    parser.add_argument("--image", type=Path, help="prepared BFS image; the test uses a copy")
+    parser.add_argument("--blkdebug", type=json.loads, help="options of QEMU's blkdebug, as JSON")
+    parser.add_argument("--write-log", type=Path, help="record writes and flushes here")
+    parser.set_defaults(monitor="")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     check_inputs(parser, args)
-
-    runtime = ROOT / "build/emulator"
-    runtime.mkdir(parents=True, exist_ok=True)
-    run_dir = Path(tempfile.mkdtemp(prefix="run.aros-", dir=runtime))
-    print(f"AROS x86_64 evidence directory: {run_dir}", flush=True)
-    names = test_inventory(ROOT / "tools/bfs-test-cases.def", args.filter)
-    for path in (args.iso, args.handler, args.test_binary):
-        print(f"{digest(path)}  {path}", flush=True)
-
-    disk = run_dir / "bfs.img"
-    with disk.open("wb") as image:
-        image.truncate(DISK_MIB * 1024 * 1024)
-    run_checked([args.bfs, "format", disk, "--label", "BFSTest", "--block-size", "4096"],
-                stdout=subprocess.DEVNULL)
-    iso = build_iso(args.iso, args.handler, args.test_binary, run_dir,
-                    args.profile, args.filter)
-    serial = run_dir / "serial.log"
-    command = [shutil.which("qemu-system-x86_64"), "-machine", "q35", "-cpu", "qemu64",
-               "-smp", "1", "-m", str(args.memory),
-               "-drive", f"file={disk},format=raw,if=ide,index=0,media=disk",
-               "-cdrom", str(iso), "-boot", "d",
-               "-serial", f"file:{serial}", "-display", "none",
-               "-monitor", "none", "-no-reboot"]
-    result = run_dir / "bfs-test.result"
     try:
-        wait_for_completion(command, serial, run_dir / "qemu.log", args.timeout)
-        extract_result(serial, result)
-        print(verify_result(result, args.profile, names), end="")
-        print(f"AROS x86_64 integration test passed ({len(names)} checks).")
+        run_guest(args)
     except (OSError, UnicodeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        if serial.is_file():
-            print(f"--- {serial} (tail) ---", file=sys.stderr)
-            print(serial.read_bytes()[-8192:].decode("ascii", errors="replace"), file=sys.stderr)
         return 1
     return 0
 
