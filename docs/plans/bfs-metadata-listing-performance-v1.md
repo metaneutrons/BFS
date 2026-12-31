@@ -284,7 +284,7 @@ evidence. No estimate of runner time or deadline is established.
 
 Focused local tests run during iteration. Final retained changes require the
 complete host/sanitizer, static/quality, conformance and relevant local Amiga
-compatibility checks before a later push, following HANDOFF.md. Remote CI is
+compatibility checks before a later push. Remote CI is
 not requested. Linux FUSE and native AROS evidence are separate claims; do not
 infer them from a host unit test or m68k emulator result.
 
