@@ -66,6 +66,46 @@ snapshots, no unreachable inode left, and a clean `bfs check`. These two tests a
 exactly, never in the full suite on a fresh image. CI runs the script after the FUSE step that
 writes the images; locally it needs those images from a Linux host with FUSE.
 
+## Images exchanged with AROS
+
+`make aros-exchange AROS_ISO=... LINUX_NORMAL=... LINUX_INTERRUPTED=...` runs
+`aros-exchange.sh` on the same two images with the native AROS x86_64 handler:
+
+- AROS reads and changes the normal image and recovers the interrupted one, with the same
+  tests and host checks as above.
+- The m68k handler reads the image that AROS changed (`exchanged_58`), and AROS reads one
+  that the m68k handler changed. The reader must leave namespace, comments and snapshots
+  as they were. `BFS_READER_HANDLER` selects the m68k reader, for example the handler of
+  v0.2.0, the first release of format v3.
+- `build/aros-exchange/aros-changed.bfs` goes back to Linux with
+  `tests/fuse/test_fuse_mount.py --amiga-image`.
+
+## Device faults and power cuts on AROS
+
+`make aros-fault-test AROS_ISO=...` runs `aros-faults.py`. QEMU injects the faults, a guest test
+states what a program must see, and the host checks the disk afterwards.
+
+| Case | Expected result |
+| --- | --- |
+| `read_error` | `Read` reports the unreadable block; other files and new changes are unaffected |
+| `write_error` | Every flush fails; the disk is byte-identical and mounts again |
+| `flush_error` | Every flush fails once the disk refuses one; the next mount finds a valid state |
+| `mount_flush_error` | The volume is not accessible; the disk is byte-identical |
+| `first_superblock`, `second_superblock` | The volume mounts from the other superblock |
+| `both_superblocks` | The volume is not accessible; the disk is byte-identical |
+| `power_cut` | Every disk that a power loss may leave holds a valid committed state |
+
+For `power_cut`, QEMU records each write and cache flush of a workload mounted with
+`COMMIT=SYNC`. Writes between two flushes may reach the disk in any order or not at all, so the
+host builds three disks per interval (some first writes, only the last one, a random choice). The
+oracle and `bfs check` examine each disk; one disk of each outcome is booted.
+
+The disk is on the IDE controller (`ata.device`). After a failed request `ahci.device` also fails
+some requests for intact sectors, which a program that reads the device without BFS shows as
+well. `--controller ahci` selects it; the superblock and power-cut cases inject no error and pass
+on both. The host's page cache takes the place of the disk's cache: this qualifies the order of
+writes and flushes that BFS and the driver issue, not a physical disk.
+
 ## The FS-UAE configuration
 
 `fsuae-config.sh` is the one place that defines the emulated machine: an A1200 with a 68040 and

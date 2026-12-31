@@ -94,6 +94,9 @@ def check(case, before_image, after_image, bfs):
     if case == "read":
         require(not before["unreachable_inodes"], "the input image holds unreachable inodes")
         expected, comments = expected_after_read(before)
+    elif case == "same":
+        # Another handler only read the image back; inodes must match as well.
+        expected, comments = {item["path"]: item for item in before["namespace"]}, before["comments"]
     else:
         require(before["unreachable_inodes"], "the interrupted image retains no inode")
         expected = {item["path"]: item for item in before["namespace"]}
@@ -115,7 +118,7 @@ def check(case, before_image, after_image, bfs):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--case", choices=("read", "reap"), required=True)
+    parser.add_argument("--case", choices=("read", "reap", "same"), required=True)
     parser.add_argument("--before", type=Path, required=True)
     parser.add_argument("--after", type=Path, required=True)
     parser.add_argument("--bfs", type=Path, default=ROOT / "build/host/bfs")

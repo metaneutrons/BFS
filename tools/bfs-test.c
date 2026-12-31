@@ -2513,6 +2513,116 @@ static void test_linux_image_reap(void)
     if (step) fail(T, step); else pass(T);
 }
 
+/* The image after linuxread_56 changed it and another system wrote nothing
+ * more: what one handler left must read the same through every other one. */
+static const char *exchanged_image_content(void)
+{
+    if (entry_count("") != 21 || entry_count("rw") != 18) return "listing";
+    if (!file_equals("oracle.txt", "live contents", 13)) return "oracle.txt";
+    if (!verify_seeded(vpath("rw/amiga-new"), 5000, 0x4C58)) return "new file";
+    if (!file_equals("rw/positions", "abcdefghi", 9)) return "extended file";
+    if (!name_absent("rw/open-target") || !name_absent("rw/removable-comment")) return "old names";
+    if (!examine_comment(vpath("rw/amiga-renamed"), "")) return "renamed file";
+    if (!examine_comment(vpath("rw/mknod-file"), "amiga comment")) return "comment";
+    if (entry_count("rw/amiga-dir") != 0) return "new directory";
+    if (!linux_soft_link_resolves()) return "soft link";
+    return append_records_intact() ? NULL : "append records";
+}
+
+static void test_exchanged_image(void)
+{
+    const char *T = "exchanged_58";
+    const char *step = exchanged_image_content();
+    if (step) fail(T, step); else pass(T);
+}
+
+/* ── Device faults and power cuts ──────────────────────────── */
+
+/* emulator-test/aros-faults.py prepares the image with faultmake_70, injects
+ * a fault into the disk of the next boot and names the test that states what
+ * the guest must see. */
+#define FAULT_FILE_SIZE 20000
+#define FAULT_GOOD_SEED 0x7001
+#define FAULT_BAD_SEED 0x7002
+
+static BOOL fault_files_intact(void)
+{
+    return verify_seeded(vpath("fault-good"), FAULT_FILE_SIZE, FAULT_GOOD_SEED) &&
+           verify_seeded(vpath("fault-bad"), FAULT_FILE_SIZE, FAULT_BAD_SEED);
+}
+
+static void test_fault_make(void)
+{
+    const char *T = "faultmake_70";
+    BOOL ok = write_seeded(vpath("fault-good"), FAULT_FILE_SIZE, FAULT_GOOD_SEED) &&
+              write_seeded(vpath("fault-bad"), FAULT_FILE_SIZE, FAULT_BAD_SEED) && flush_volume();
+    /* Both superblocks shall describe a state that holds the files. */
+    for (int i = 0; ok && i < 2; i++)
+        ok = SetComment(vpath("fault-good"), i ? "" : "commit") && flush_volume();
+    if (ok) pass(T); else fail(T, "prepare");
+}
+
+/* A fault that costs nothing: the files read back and the volume takes changes. */
+static void test_fault_kept(void)
+{
+    const char *T = "faultkept_71";
+    if (!fault_files_intact()) { fail(T, "files"); return; }
+    BOOL ok = write_seeded(vpath("fault-new"), 9000, 0x7101) && flush_volume() &&
+              verify_seeded(vpath("fault-new"), 9000, 0x7101) &&
+              DeleteFile(vpath("fault-new")) && flush_volume();
+    if (ok) pass(T); else fail(T, "change the volume");
+}
+
+/* One data block of fault-bad is unreadable: Read must report it and nothing
+ * else on the volume may suffer. */
+static void test_fault_read(void)
+{
+    const char *T = "faultread_72";
+    BPTR fh = Open(vpath("fault-bad"), MODE_OLDFILE);
+    if (!fh) { fail(T, "open"); return; }
+    LONG got = Read(fh, databuf, FAULT_FILE_SIZE);
+    LONG error = IoErr();
+    Close(fh);
+    if (got != -1 || error == 0) { fail(T, "the read error is not reported"); return; }
+    if (!verify_seeded(vpath("fault-good"), FAULT_FILE_SIZE, FAULT_GOOD_SEED)) {
+        fail(T, "another file");
+        return;
+    }
+    BOOL ok = write_seeded(vpath("fault-new"), 9000, 0x7101) && flush_volume() &&
+              verify_seeded(vpath("fault-new"), 9000, 0x7101);
+    if (ok) pass(T); else fail(T, "change the volume");
+}
+
+/* The disk refuses writes or cache flushes: a flush must not report success,
+ * neither the first one nor a later one. */
+static void test_fault_commit(void)
+{
+    const char *T = "faultcommit_73";
+    BPTR fh = Open(vpath("fault-new"), MODE_NEWFILE);
+    if (fh) {
+        fill(databuf, 9000, 0x7301);
+        Write(fh, databuf, 9000);
+        Close(fh);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (flush_volume()) { fail(T, "flush reports success"); return; }
+        if (IoErr() == 0) { fail(T, "flush reports no error code"); return; }
+    }
+    pass(T);
+}
+
+/* The volume cannot be mounted safely, so nothing on it may be reachable. */
+static void test_fault_unmounted(void)
+{
+    const char *T = "faultnomount_74";
+    BPTR lock = Lock(vol, SHARED_LOCK);
+    if (lock) { UnLock(lock); fail(T, "the volume is accessible"); return; }
+    if (IoErr() == 0) { fail(T, "no error code"); return; }
+    BPTR fh = Open(vpath("fault-new"), MODE_NEWFILE);
+    if (fh) { Close(fh); fail(T, "a file can be created"); return; }
+    pass(T);
+}
+
 #ifdef BFS_TRACE_SCENARIOS
 /* ── Trace scenarios ───────────────────────────────────────── */
 /* Scripted listings of the image that tools/bfs-trace-image.c makes, run

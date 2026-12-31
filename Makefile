@@ -5,6 +5,8 @@
 #   make amiga       — cross-compile Amiga handler (requires bebbo's gcc)
 #   make aros        — cross-compile native AROS x86_64 handler, CLI and test program
 #   make aros-ci-test — run the integration test on AROS x86_64 in QEMU
+#   make aros-fault-test — device faults and power cuts on AROS x86_64 in QEMU
+#   make aros-exchange — exchange images between AROS, Linux and m68k
 #   make aros-check — check the handler and CLI against the AROS SDK
 #   make morphos     — cross-compile the native MorphOS PowerPC handler, bfs and bfs-test
 #   make clean
@@ -102,7 +104,7 @@ AROS_DOS_NAME_TEST_BIN = $(BUILD_HOST)/test_dos_name_aros_profile
 # ── Phony targets ───────────────────────────────────────────
 .PHONY: setup check repository-audit quality-gates shellcheck actionlint secrets-scan analyze \
 	codacy-setup codacy-check \
-	host-test coverage sanitize amiga aros aros-ci-test aros-check morphos \
+	host-test coverage sanitize amiga aros aros-ci-test aros-fault-test aros-exchange aros-check morphos \
 	amiga-stresstest clean tools stress-test bench release \
 	conformance conformance-test linux-qualification-fast linux-qualification-soak \
 	linux-qualification-soak-preflight linux-qualification-soak-verify qualification-tests \
@@ -463,6 +465,18 @@ aros-ci-test: aros $(BUILD_HOST)/bfs
 	python3 emulator-test/aros-ci-test.py --iso "$(AROS_ISO)" \
 		--handler $(BUILD_AROS)/bfshandler --test-binary $(BUILD_AROS)/bfs-test \
 		--bfs $(BUILD_HOST)/bfs
+
+aros-fault-test: aros $(BUILD_HOST)/bfs
+	@test -n "$(AROS_ISO)" || { echo "Set AROS_ISO to a bootable AROS x86_64 ISO" >&2; exit 2; }
+	python3 emulator-test/aros-faults.py --iso "$(AROS_ISO)" --timeout 300 \
+		--handler $(BUILD_AROS)/bfshandler --test-binary $(BUILD_AROS)/bfs-test \
+		--bfs $(BUILD_HOST)/bfs
+
+# LINUX_NORMAL and LINUX_INTERRUPTED are the images of tests/fuse/test_fuse_mount.py.
+aros-exchange: aros amiga amiga-test $(BUILD_HOST)/bfs
+	@test -n "$(AROS_ISO)" || { echo "Set AROS_ISO to a bootable AROS x86_64 ISO" >&2; exit 2; }
+	AROS_ISO="$(AROS_ISO)" bash emulator-test/aros-exchange.sh \
+		"$(LINUX_NORMAL)" "$(LINUX_INTERRUPTED)" build/aros-exchange
 
 # ── Native MorphOS (PowerPC) ────────────────────────────────
 # MORPHOS_CC is the cross compiler of github.com/metaneutrons/morphos-cross with
