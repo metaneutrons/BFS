@@ -6,6 +6,7 @@
 #   make aros        — cross-compile native AROS x86_64 handler, CLI and test program
 #   make aros-ci-test — run the integration test on AROS x86_64 in QEMU
 #   make aros-fault-test — device faults and power cuts on AROS x86_64 in QEMU
+#   make aros-platform-test — 64-bit addresses, stack, reset and floppy change on AROS x86_64
 #   make aros-exchange — exchange images between AROS, Linux and m68k
 #   make aros-check — check the handler and CLI against the AROS SDK
 #   make morphos     — cross-compile the native MorphOS PowerPC handler, bfs and bfs-test
@@ -104,7 +105,7 @@ AROS_DOS_NAME_TEST_BIN = $(BUILD_HOST)/test_dos_name_aros_profile
 # ── Phony targets ───────────────────────────────────────────
 .PHONY: setup check repository-audit quality-gates shellcheck actionlint secrets-scan analyze \
 	codacy-setup codacy-check \
-	host-test coverage sanitize amiga aros aros-ci-test aros-fault-test aros-exchange aros-check morphos \
+	host-test coverage sanitize amiga aros aros-ci-test aros-fault-test aros-platform-test aros-exchange aros-check morphos \
 	amiga-stresstest clean tools stress-test bench release \
 	conformance conformance-test linux-qualification-fast linux-qualification-soak \
 	linux-qualification-soak-preflight linux-qualification-soak-verify qualification-tests \
@@ -440,7 +441,10 @@ $(BUILD_AROS)/%.o: %.c $(AROS_HEADERS) Makefile version.txt $(BUILD_AROS)/.confi
 
 # The test and benchmark programs pass C strings to dos.library directly
 # (see AMIGA_WARNINGS).
-$(AROS_TEST_OBJS) $(AROS_BENCH_OBJS): AROS_CFLAGS += -Wno-pointer-sign
+$(BUILD_AROS)/platform-probe: $(BUILD_AROS)/tests/amiga/aros_platform_probe.o
+	$(AROS_CC) $(AROS_FLAGS) -o $@ $^
+
+$(BUILD_AROS)/tests/amiga/aros_platform_probe.o $(AROS_TEST_OBJS) $(AROS_BENCH_OBJS): AROS_CFLAGS += -Wno-pointer-sign
 
 # The handler has its own entry point and heap. Let the compiler driver
 # select the SDK libraries and runtime for the target.
@@ -473,6 +477,12 @@ aros-fault-test: aros $(BUILD_HOST)/bfs
 		--bfs $(BUILD_HOST)/bfs
 
 # LINUX_NORMAL and LINUX_INTERRUPTED are the images of tests/fuse/test_fuse_mount.py.
+aros-platform-test: aros $(BUILD_AROS)/platform-probe $(BUILD_HOST)/bfs
+	@test -n "$(AROS_ISO)" || { echo "Set AROS_ISO to a bootable AROS x86_64 ISO" >&2; exit 2; }
+	python3 emulator-test/aros-platform.py --iso "$(AROS_ISO)" --timeout 600 \
+		--handler $(BUILD_AROS)/bfshandler --test-binary $(BUILD_AROS)/bfs-test \
+		--bfs $(BUILD_HOST)/bfs --probe $(BUILD_AROS)/platform-probe
+
 aros-exchange: aros amiga amiga-test $(BUILD_HOST)/bfs
 	@test -n "$(AROS_ISO)" || { echo "Set AROS_ISO to a bootable AROS x86_64 ISO" >&2; exit 2; }
 	AROS_ISO="$(AROS_ISO)" bash emulator-test/aros-exchange.sh \
