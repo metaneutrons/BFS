@@ -26,6 +26,7 @@ LOG_PREFIX = "BFS-LOG\t"
 DONE_PREFIX = "BFS-DONE\t"
 # SMP debug output includes a timestamp, task address and CPU number.
 SMP_PREFIX = re.compile(rb"^[0-9a-fA-F]+ 0x[0-9a-fA-F]+ \| [0-9]+ \| ")
+MIB = 1024 * 1024
 DISK_MIB = 32
 SECTORS_PER_TRACK = 32
 # The QEMU machine whose disk controller each AROS device drives.
@@ -40,7 +41,7 @@ Unit      = 0
 Surfaces  = 1
 BlocksPerTrack = {sectors_per_track}
 BlockSize = 512
-LowCyl    = 0
+LowCyl    = {low_cylinder}
 HighCyl   = {high_cylinder}
 Buffers   = 50
 BufMemType = 0
@@ -60,42 +61,51 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def mountlist(disk, controller, control):
+def mountlist(args, disk):
+    """The BFS volume fills the disk from --offset-mib on; --mount-entry replaces entries."""
     track = SECTORS_PER_TRACK * 512
     size = disk.stat().st_size
     if not size or size % track:
         raise ValueError(f"{disk}: the size is not a multiple of {track} bytes")
-    return MOUNTLIST.format(device=controller, sectors_per_track=SECTORS_PER_TRACK,
-                            high_cylinder=size // track - 1, control=control)
+    text = MOUNTLIST.format(device=args.controller, sectors_per_track=SECTORS_PER_TRACK,
+                            low_cylinder=args.offset_mib * MIB // track,
+                            high_cylinder=size // track - 1, control=args.control)
+    for entry in args.mount_entry:
+        name = entry.partition("=")[0].strip()
+        text = re.sub(rf"(?m)^{re.escape(name)} *=.*\n", "", text) + f"{entry}\n"
+    return text
 
 
-def user_startup(profile, filter_name):
+def test_command(args):
     # BFS0: is mounted with LONGNAMES; the FS-UAE suite covers the default.
     arguments = ["BFS0:", "SERIAL", "LONGNAMES"]
-    if filter_name:
-        arguments.append(filter_name)
-    if profile == "quick":
+    if args.filter:
+        arguments.append(args.filter)
+    if args.profile == "quick":
         arguments.append("QUICK")
-    return "; BFS integration test, written by emulator-test/aros-ci-test.py\n" \
-           "Stack 65536\n" \
-           f"C:bfs-test {' '.join(arguments)}\n"
+    return f"C:bfs-test {' '.join(arguments)}"
 
 
-def build_iso(args, run_dir, disk):
+def build_iso(args, run_dir, disk, command, *programs):
+    """A boot CD that mounts BFS0: and runs command; programs also go to C:."""
     staging = run_dir / "staging"
     staging.mkdir()
     # The CD file system takes the protection bits from the Rock Ridge
     # modes; without the execute bits AROS refuses to run the program.
-    for source, name in ((args.handler, "bfshandler"), (args.test_binary, "bfs-test")):
-        shutil.copyfile(source, staging / name)
-        (staging / name).chmod(0o755)
-    (staging / "BFS0").write_text(mountlist(disk, args.controller, args.control), encoding="ascii")
-    (staging / "User-Startup").write_text(user_startup(args.profile, args.filter), encoding="ascii")
+    maps = []
+    for source, target in ((args.handler, "/L/bfshandler"), (args.test_binary, "/C/bfs-test"),
+                           *((program, f"/C/{program.name}") for program in programs)):
+        copy = staging / Path(target).name
+        shutil.copyfile(source, copy)
+        copy.chmod(0o755)
+        maps += ["-map", copy, target]
+    (staging / "BFS0").write_text(mountlist(args, disk), encoding="ascii")
+    (staging / "User-Startup").write_text(
+        "; BFS integration test, written by emulator-test/aros-ci-test.py\n"
+        f"Stack 65536\n{command}\n", encoding="ascii")
     iso = run_dir / "bfs-test.iso"
-    maps = ["-map", staging / "bfshandler", "/L/bfshandler",
-            "-map", staging / "bfs-test", "/C/bfs-test",
-            "-map", staging / "BFS0", "/Devs/DOSDrivers/BFS0",
-            "-map", staging / "User-Startup", "/S/User-Startup"]
+    maps += ["-map", staging / "BFS0", "/Devs/DOSDrivers/BFS0",
+             "-map", staging / "User-Startup", "/S/User-Startup"]
     remaster(run_checked, args.iso, iso, staging, maps, serial=True)
     return iso
 
@@ -152,9 +162,14 @@ def prepare_disk(args, run_dir):
         shutil.copyfile(args.image, disk)
         return disk
     with disk.open("wb") as image:
-        image.truncate(DISK_MIB * 1024 * 1024)
+        image.truncate(DISK_MIB * MIB)
     run_checked([args.bfs, "format", disk, "--label", "BFSTest", "--block-size", "4096"],
                 stdout=subprocess.DEVNULL)
+    if args.offset_mib:
+        volume = disk.read_bytes()
+        with disk.open("wb") as image:
+            image.seek(args.offset_mib * MIB)
+            image.write(volume)
     return disk
 
 
@@ -194,7 +209,7 @@ def run_guest(args):
     for path in (args.iso, args.handler, args.test_binary):
         print(f"{digest(path)}  {path}", flush=True)
     disk = prepare_disk(args, run_dir)
-    iso = build_iso(args, run_dir, disk)
+    iso = build_iso(args, run_dir, disk, test_command(args))
     serial, result = run_dir / "serial.log", run_dir / "bfs-test.result"
     try:
         wait_for_completion(qemu_command(args, disk, iso, serial), serial,
@@ -234,6 +249,9 @@ def build_parser(description=__doc__):
     parser.add_argument("--cpus", type=int, default=1, help="more than one needs an SMP ISO")
     parser.add_argument("--controller", choices=sorted(MACHINES), default="ahci")
     parser.add_argument("--control", default="LONGNAMES", help="Control entry of the mountlist")
+    parser.add_argument("--offset-mib", type=int, default=0, help="where the volume starts on the disk")
+    parser.add_argument("--mount-entry", action="append", default=[],
+                        help="mountlist entry to add or replace, as NAME = VALUE")
     parser.add_argument("--image", type=Path, help="prepared BFS image; the test uses a copy")
     parser.add_argument("--blkdebug", type=json.loads, help="options of QEMU's blkdebug, as JSON")
     parser.add_argument("--write-log", type=Path, help="record writes and flushes here")
