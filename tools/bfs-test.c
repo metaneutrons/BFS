@@ -1438,6 +1438,22 @@ static void test_exact_block(void)
     pass(T);
 }
 
+/* An empty name is the directory itself, which cannot be opened as a file.
+ * The AROS shell opens one for each blank script line. */
+static BOOL refuses_empty_name(void)
+{
+    static const LONG modes[] = { MODE_OLDFILE, MODE_READWRITE, MODE_NEWFILE };
+    for (ULONG i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        BPTR fh = Open(vpath(""), modes[i]);
+        if (fh) {
+            Close(fh);
+            return FALSE;
+        }
+        if (IoErr() != ERROR_OBJECT_WRONG_TYPE) return FALSE;
+    }
+    return TRUE;
+}
+
 static void test_empty_file(void)
 {
     const char *T = "empty_26";
@@ -1451,6 +1467,7 @@ static void test_empty_file(void)
     close_checked(fh);
     if (got != 0) { fail(T, "size"); DeleteFile(p); return; }
     DeleteFile(p);
+    if (!refuses_empty_name()) { fail(T, "empty name"); return; }
     pass(T);
 }
 
