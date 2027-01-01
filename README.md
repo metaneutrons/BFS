@@ -10,8 +10,9 @@
 > format v3, unreadable by v0.1 drivers. The release gate boots the packaged
 > 68020 handler, CLI and integration tests on an emulated 68040 with AROS ROMs
 > and an HDF. The 68030, 68040, 68060 and 68080 variants get build and archive
-> checks only. Physical hardware, AMMX and native AROS x86_64 remain outside
-> this gate. See the [published releases](https://github.com/metaneutrons/BFS/releases).
+> checks only. Native AROS x86_64 is outside this gate: it is tested by hand
+> in QEMU and has no release binaries. Physical hardware and AMMX are not
+> qualified. See the [published releases](https://github.com/metaneutrons/BFS/releases).
 
 ## Motivation
 
@@ -127,7 +128,8 @@ version (see [format versions and releases](docs/format-compatibility.md#format-
 ## Limitations
 
 - **Data update atomicity** — snapshot-shared data uses COW; unshared live data can be overwritten in place. Ordered writes do not make those in-place updates atomic.
-- **Reclamation and memory** — deletion is crash-resumable at committed inode boundaries. Large reclaim units reserve memory before mutation and can exceed the inline deferred-free queue, but memory exhaustion still prevents completion. Deferred frees are not a persistent journal; interrupted operations can leak space. See [failure semantics](docs/failure-semantics.md).
+- **Reclamation and memory** — an interrupted snapshot deletion resumes at the next mount, after the last inode whose blocks were released in a commit. Large reclaim units reserve memory before mutation and can exceed the inline deferred-free queue, but memory exhaustion still prevents completion. Deferred frees are not a persistent journal; interrupted operations can leak space. See [failure semantics](docs/failure-semantics.md).
+- **Native AROS x86_64** — tested in QEMU only. Ctrl-Alt-Del and `C:Reboot` reset a PC without warning the handler, so a change from the last second can be lost; the volume stays consistent. See the [port audit](docs/platform-contract/aros-x86_64-audit.md#limits).
 - **Physical hardware qualification** — no production use on actual Amiga hardware has been established. In particular, the 68080 build has not yet been qualified on Apollo hardware and AMMX is not used.
 
 ## Building
@@ -177,8 +179,24 @@ The handler, `bfs` and `bfs-test` are written to `build/aros/pc-x86_64`.
 
 The [QEMU test](emulator-test/README.md#native-aros-x86_64) requires
 `qemu-system-x86_64`, `xorriso` and a matching x86_64 AROS boot ISO with
-GRUB BIOS support. It uses a temporary copy of the CD and a fresh BFS disk.
-Native x86_64 tests currently run locally.
+GRUB BIOS support. It uses a temporary copy of the CD and fresh BFS disks.
+These tests run locally, not in CI:
+
+| Target | What it tests |
+| --- | --- |
+| `make aros-ci-test` | the `bfs-test` suite on a fresh volume |
+| `make aros-platform-test` | reset, disk change, memory above 4 GiB and a partition beyond 4 GiB |
+| `make aros-fault-test` | read, write and flush errors, damaged superblocks and power cuts |
+| `make aros-exchange` | images exchanged with Linux and the 68k handler |
+
+All of them need `AROS_ISO`; `aros-exchange` also needs the
+[images from Linux](emulator-test/README.md#images-exchanged-with-aros) and the
+68k cross compiler. The [port audit](docs/platform-contract/aros-x86_64-audit.md)
+records the results and the limits of the port.
+
+To use the handler, copy `bfshandler` to `L:` and `bfs` to `C:` and write a
+Mountlist entry as [on the Amiga](#installation-on-amiga), with the AROS device
+of the disk, for example `ahci.device` or `ata.device`.
 
 ### Native MorphOS PowerPC (build only)
 
@@ -247,7 +265,8 @@ owners and timestamps make it reproducible: the release workflow builds it
 twice, requires identical bytes and compares every file with the commit tree. Package
 builds should fetch this archive and pin its SHA-256 from `SHA256SUMS`, not the
 source downloads GitHub generates on request. Releases up to v0.2.1 have no
-source archive.
+source archive. Native AROS and MorphOS binaries are not part of a release;
+build them from source.
 
 ### Linux / POSIX administration
 
