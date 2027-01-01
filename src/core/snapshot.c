@@ -273,9 +273,31 @@ typedef struct {
     bfs_fs_t *fs;
     uint32_t count;
     uint32_t last_ino;
+    size_t blocks;
+    size_t limit;
     bfs_err_t err;
     bool preflight;
 } reclaim_scan_ctx_t;
+
+/* Blocks that the inodes of one deletion commit may refer to. Each can retire
+ * a refcount node besides itself, and a nearly full volume needs its free
+ * blocks for the nodes that the commit writes. */
+static size_t reclaim_batch_limit(const bfs_fs_t *fs)
+{
+    uint32_t queue = bfs_fs_pending_cap(fs) / 4u;
+    uint32_t space = fs->freespace.total_free / 8u;
+    return queue < space ? queue : space;
+}
+
+/* Whether an inode with this many blocks still fits into the deletion commit.
+ * The first one always does, however large it is. A later one must not drain
+ * the queue: that commit would store refcounts without the cursor. */
+static bool reclaim_batch_fits(const reclaim_scan_ctx_t *c, size_t blocks)
+{
+    if (c->count == 0) return true;
+    size_t pending = (size_t)c->fs->pending_count + blocks + BFS_BTREE_MAX_OP_FREES;
+    return c->blocks + blocks <= c->limit && pending <= bfs_fs_pending_cap(c->fs);
+}
 
 typedef struct {
     block_vec_t blocks;
@@ -425,6 +447,12 @@ static bool reclaim_inode_cb(const void *key, const void *val, void *ctx)
                     c->fs, (uint32_t)collect.blocks.count + BFS_BTREE_MAX_OP_FREES);
         }
     }
+    if (collect.err == BFS_OK && !c->preflight &&
+        !reclaim_batch_fits(c, collect.blocks.count)) {
+        block_vec_free(&collect.blocks);
+        return false; /* This inode starts the next commit. */
+    }
+    c->blocks += collect.blocks.count;
     if (collect.err == BFS_OK && !c->preflight)
         collect.err = snapshot_ref_dec_blocks_atomic(c->fs, &collect.blocks);
     block_vec_free(&collect.blocks);
@@ -436,10 +464,10 @@ static bool reclaim_inode_cb(const void *key, const void *val, void *ctx)
 
     c->last_ino = ino;
     c->count++;
-    /* Persist progress after every inode. This makes the record cursor and its
-     * refcount changes one COW transaction, so an interrupted deletion never
-     * replays a partially reclaimed inode. */
-    return c->preflight;
+    /* The caller stores the cursor in the transaction that holds the refcount
+     * changes of these inodes, so an interrupted deletion never replays a
+     * partially reclaimed inode. */
+    return true;
 }
 
 static bfs_err_t snapshot_preflight_delete(bfs_fs_t *fs,
@@ -475,6 +503,103 @@ static bfs_err_t snapshot_preflight_delete(bfs_fs_t *fs,
     return err;
 }
 
+/* Commit the name .deleting_<id>, which makes the deletion resumable. */
+static bfs_err_t snapshot_mark_deleting(bfs_fs_t *fs, bfs_btree_t *snap_tree,
+                                        uint32_t snapshot_id,
+                                        bfs_snapshot_record_t *rec)
+{
+    char new_name[BFS_SNAPSHOT_NAME_MAX];
+    format_deleting_name(new_name, snapshot_id);
+    memset(rec->name, 0, sizeof(rec->name));
+    memcpy(rec->name, new_name, strlen(new_name));
+    rec->timestamp = bfs_be32(0); /* Init last_reclaimed_ino to 0 */
+
+    uint32_t key = bfs_be32(snapshot_id);
+    bfs_err_t err = bfs_btree_update(snap_tree, &key, rec);
+    if (err != BFS_OK) return err;
+    fs->txn.sb_new.snapshot_tree_root = bfs_be32(snap_tree->root);
+    return bfs_txn_commit(fs);
+}
+
+static bfs_err_t snapshot_commit_reclaim(bfs_fs_t *fs, const bfs_btree_t *snap_tree)
+{
+    fs->txn.sb_new.snapshot_tree_root = bfs_be32(snap_tree->root);
+    fs->txn.sb_new.refcount_tree_root = bfs_be32(fs->refcount.tree.root);
+    return bfs_txn_commit(fs);
+}
+
+/* The last unit: release both metadata trees and remove the record. */
+static bfs_err_t snapshot_finish_delete(bfs_fs_t *fs, bfs_btree_t *snap_tree,
+                                        const uint32_t *key,
+                                        bfs_dir_tree_t *old_dir,
+                                        bfs_btree_t *old_inode)
+{
+    /* Validate and collect both metadata trees before changing a
+     * refcount, reserving the complete atomic reclaim unit in memory. */
+    uint32_t cap = bfs_fs_pending_cap(fs);
+    reclaim_blocks_t collect = {
+        .blocks = {0},
+        .limit = cap >= BFS_PENDING_FREES_MAX ? fs->bio->block_count :
+                 cap > BFS_BTREE_MAX_OP_FREES
+                     ? cap - BFS_BTREE_MAX_OP_FREES : 0,
+        .err = BFS_OK,
+    };
+    bfs_err_t err = bfs_btree_walk_nodes(&old_dir->tree, reclaim_collect_block,
+                                         &collect);
+    if (err == BFS_OK && collect.err == BFS_OK)
+        err = bfs_btree_walk_nodes(old_inode, reclaim_collect_block, &collect);
+    if (err == BFS_OK) err = collect.err;
+    if (err == BFS_OK)
+        err = snapshot_ref_dec_blocks_atomic(fs, &collect.blocks);
+    block_vec_free(&collect.blocks);
+    if (err != BFS_OK) return err;
+
+    err = bfs_btree_delete(snap_tree, key);
+    if (err != BFS_OK) return err;
+    if (snap_tree->root == BFS_BLK_NULL &&
+        fs->refcount.tree.root != BFS_BLK_NULL)
+        return BFS_ERR_CORRUPT;
+    fs->has_snapshots = snap_tree->root != BFS_BLK_NULL;
+    return snapshot_commit_reclaim(fs, snap_tree);
+}
+
+/* One committed unit: the next inodes with the cursor, or the last unit. */
+static bfs_err_t snapshot_reclaim_step(bfs_fs_t *fs, bfs_btree_t *snap_tree,
+                                       const uint32_t *key,
+                                       bfs_snapshot_record_t *rec, bool *done)
+{
+    bfs_dir_tree_t old_dir;
+    bfs_btree_t old_inode;
+    bfs_err_t err = bfs_snapshot_open(rec, fs->bio,
+                                     bfs_freespace_allocator(&fs->freespace),
+                                     &old_dir, &old_inode);
+    if (err != BFS_OK) return err;
+
+    uint32_t last_reclaimed = bfs_be32(rec->timestamp);
+    reclaim_scan_ctx_t c = {
+        .fs = fs,
+        .count = 0,
+        .last_ino = last_reclaimed,
+        .limit = reclaim_batch_limit(fs),
+        .err = BFS_OK,
+    };
+
+    /* The scan starts at the first key >= start_key. */
+    uint32_t start_key = bfs_be32(last_reclaimed + 1u);
+    err = bfs_btree_scan(&old_inode, &start_key, reclaim_inode_cb, &c);
+    if (err == BFS_OK) err = c.err;
+    if (err != BFS_OK) return err;
+
+    *done = c.count == 0;
+    if (*done)
+        return snapshot_finish_delete(fs, snap_tree, key, &old_dir, &old_inode);
+
+    rec->timestamp = bfs_be32(c.last_ino);
+    err = bfs_btree_update(snap_tree, key, rec);
+    if (err != BFS_OK) return err;
+    return snapshot_commit_reclaim(fs, snap_tree);
+}
+
 bfs_err_t bfs_snapshot_delete_unlocked(bfs_fs_t *fs, uint32_t snapshot_id)
 {
     if (!fs || !fs->mounted || snapshot_id == 0) return BFS_ERR_INVAL;
@@ -502,105 +627,18 @@ bfs_err_t bfs_snapshot_delete_unlocked(bfs_fs_t *fs, uint32_t snapshot_id)
     if (err != BFS_OK)
         return err;
 
-    /* Rename to .deleting_<id> first if not already renamed */
     if (!is_deleting_name((const char *)rec.name)) {
         /* Reject an oversized or unreadable graph before making deletion
          * resumable; otherwise every later mount would retry the same failure. */
         err = snapshot_preflight_delete(fs, &rec);
         if (err != BFS_OK) return err;
-        char new_name[BFS_SNAPSHOT_NAME_MAX];
-        format_deleting_name(new_name, snapshot_id);
-        memset(rec.name, 0, sizeof(rec.name));
-        memcpy(rec.name, new_name, strlen(new_name));
-        rec.timestamp = bfs_be32(0); /* Init last_reclaimed_ino to 0 */
-
-        err = bfs_btree_update(&snap_tree, &key, &rec);
-        if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
-
-        fs->txn.sb_new.snapshot_tree_root = bfs_be32(snap_tree.root);
-        err = bfs_txn_commit(fs);
-        if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
+        err = snapshot_mark_deleting(fs, &snap_tree, snapshot_id, &rec);
     }
 
-    /* Decrement refcounts for all nodes and file data in the snapshot graph progressively. */
     bool done = false;
-    while (!done) {
-        /* Re-init old_dir and old_inode tree helpers using the latest roots in 'rec' */
-        bfs_dir_tree_t old_dir;
-        bfs_btree_t old_inode;
-        err = bfs_snapshot_open(&rec, fs->bio, bfs_freespace_allocator(&fs->freespace),
-                                &old_dir, &old_inode);
-        if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
-
-        uint32_t last_reclaimed = bfs_be32(rec.timestamp);
-        reclaim_scan_ctx_t c = {
-            .fs = fs,
-            .count = 0,
-            .last_ino = last_reclaimed,
-            .err = BFS_OK,
-        };
-
-        /* Since start_key in bfs_btree_scan returns >= start_key, we search for last_reclaimed + 1 */
-        uint32_t next_ino = last_reclaimed + 1;
-        uint32_t start_key = bfs_be32(next_ino);
-
-        err = bfs_btree_scan(&old_inode, &start_key, reclaim_inode_cb, &c);
-        if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
-        if (c.err != BFS_OK) return snapshot_recover_after_error(fs, c.err);
-
-        if (c.count == 0) {
-            /* No more inodes to reclaim! We are done with the inode data blocks */
-            done = true;
-
-            /* Validate and collect both metadata trees before changing a
-             * refcount, reserving the complete atomic reclaim unit in memory. */
-            uint32_t cap = bfs_fs_pending_cap(fs);
-            reclaim_blocks_t collect = {
-                .blocks = {0},
-                .limit = cap >= BFS_PENDING_FREES_MAX ? fs->bio->block_count :
-                         cap > BFS_BTREE_MAX_OP_FREES
-                             ? cap - BFS_BTREE_MAX_OP_FREES : 0,
-                .err = BFS_OK,
-            };
-            err = bfs_btree_walk_nodes(&old_dir.tree, reclaim_collect_block,
-                                       &collect);
-            if (err == BFS_OK && collect.err == BFS_OK)
-                err = bfs_btree_walk_nodes(&old_inode, reclaim_collect_block,
-                                           &collect);
-            if (err == BFS_OK) err = collect.err;
-            if (err == BFS_OK)
-                err = snapshot_ref_dec_blocks_atomic(fs, &collect.blocks);
-            block_vec_free(&collect.blocks);
-            if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
-
-            /* Finally, remove the snapshot record from the snapshot tree completely */
-            err = bfs_btree_delete(&snap_tree, &key);
-            if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
-            if (snap_tree.root == BFS_BLK_NULL &&
-                fs->refcount.tree.root != BFS_BLK_NULL)
-                return snapshot_recover_after_error(fs, BFS_ERR_CORRUPT);
-            fs->has_snapshots = snap_tree.root != BFS_BLK_NULL;
-            fs->txn.sb_new.snapshot_tree_root = bfs_be32(snap_tree.root);
-            fs->txn.sb_new.refcount_tree_root = bfs_be32(fs->refcount.tree.root);
-
-            err = bfs_txn_commit(fs);
-            if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
-        } else {
-            /* Persist the single fully reclaimed inode. */
-            /* Update the last reclaimed ino in the snapshot record */
-            rec.timestamp = bfs_be32(c.last_ino);
-
-            err = bfs_btree_update(&snap_tree, &key, &rec);
-            if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
-
-            fs->txn.sb_new.snapshot_tree_root = bfs_be32(snap_tree.root);
-            fs->txn.sb_new.refcount_tree_root = bfs_be32(fs->refcount.tree.root);
-
-            err = bfs_txn_commit(fs);
-            if (err != BFS_OK) return snapshot_recover_after_error(fs, err);
-        }
-    }
-    return BFS_OK;
+    while (err == BFS_OK && !done)
+        err = snapshot_reclaim_step(fs, &snap_tree, &key, &rec, &done);
+    return err == BFS_OK ? BFS_OK : snapshot_recover_after_error(fs, err);
 }
 
 /* ── List ──────────────────────────────────────────────────── */

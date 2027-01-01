@@ -3,6 +3,7 @@
 #include "bfs_fs.h"
 #include "bfs_file.h"
 #include "bfs_snapshot.h"
+#include "bfs_fsck.h"
 #include "block_device_emu.h"
 #include <string.h>
 #include <unistd.h>
@@ -323,6 +324,57 @@ static void test_next_visible_snapshot(void)
     teardown(fs);
 }
 
+/* Names of a fixed length: a letter pair from the index. */
+static void numbered_name(char name[3], int index)
+{
+    name[0] = 'f';
+    name[1] = (char)('A' + index / 26);
+    name[2] = (char)('a' + index % 26);
+}
+
+/* One commit per inode made the deletion of a snapshot with thousands of
+ * files take minutes. Small files share a commit. */
+static void test_deletion_batches_small_files(void)
+{
+    enum { FILES = 300 };
+    bfs_fs_t *fs = setup();
+    static uint8_t data[BS + 1];
+    memset(data, 0x5A, sizeof(data));
+    for (int i = 0; i < FILES; i++) {
+        char name[3];
+        numbered_name(name, i);
+        uint32_t ino;
+        bfs_file_t file;
+        TEST_ASSERT_EQ(bfs_fs_create_file(fs, BFS_ROOT_INO, name, sizeof(name), &ino), BFS_OK);
+        TEST_ASSERT_EQ(bfs_file_open(&file, fs, ino), BFS_OK);
+        TEST_ASSERT_EQ(bfs_file_write(&file, data, sizeof(data)), (int32_t)sizeof(data));
+        TEST_ASSERT_EQ(bfs_file_release_deferred(&file), BFS_OK);
+    }
+    TEST_ASSERT_EQ(bfs_snapshot_create(fs, "many"), BFS_OK);
+    for (int i = 0; i < FILES; i += 2) {
+        char name[3];
+        numbered_name(name, i);
+        TEST_ASSERT_EQ(bfs_fs_delete_file(fs, BFS_ROOT_INO, name, sizeof(name)), BFS_OK);
+    }
+    TEST_ASSERT_EQ(bfs_fs_sync(fs), BFS_OK);
+
+    uint32_t free_before = fs->freespace.total_free;
+    uint64_t first = bfs_txn_id(&fs->txn);
+    TEST_ASSERT_EQ(bfs_snapshot_delete(fs, 1), BFS_OK);
+    TEST_ASSERT(bfs_txn_id(&fs->txn) - first < FILES / 3);
+    TEST_ASSERT(!fs->has_snapshots);
+    TEST_ASSERT(fs->freespace.total_free >= free_before + FILES);
+
+    bfs_bio_t *bio = fs->bio;
+    TEST_ASSERT_EQ(bfs_fs_unmount(fs), BFS_OK);
+    bfs_fsck_report_t report = {0};
+    TEST_ASSERT_EQ(bfs_fs_mount_readonly(fs, bio), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_check(fs, false, &report), BFS_OK);
+    TEST_ASSERT_EQ(report.errors, 0);
+    TEST_ASSERT_EQ(report.leaked_blocks, 0);
+    teardown(fs);
+}
+
 TEST_SUITE_BEGIN("Snapshots")
     TEST_RUN(test_create_snapshot);
     TEST_RUN(test_next_visible_snapshot);
@@ -332,4 +384,5 @@ TEST_SUITE_BEGIN("Snapshots")
     TEST_RUN(test_no_snapshot_overhead);
     TEST_RUN(test_delete_preflights_large_inode);
     TEST_RUN(test_interrupted_deletion_resume);
+    TEST_RUN(test_deletion_batches_small_files);
 TEST_SUITE_END()

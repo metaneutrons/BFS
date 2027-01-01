@@ -62,9 +62,9 @@ references. On failure, reload the latest committed roots. A failed
 publication may already have reached the device. Deletion first validates
 the graph, then converts the
 record name to `.deleting_<id>` and sets its cursor to zero in a committed
-transaction. Each subsequent committed unit advances the cursor only after the
-corresponding inode's references have been reclaimed. The final unit removes
-the record and updates snapshot/refcount roots together.
+transaction. Each subsequent committed unit reclaims the references of one or
+more inodes completely and advances the cursor to the last of them. The final
+unit removes the record and updates snapshot/refcount roots together.
 
 Mount scans for deletion-prefixed records and resumes them before returning a
 mounted filesystem. It can therefore write and cannot serve as a strict
