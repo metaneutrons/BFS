@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.1](https://github.com/metaneutrons/BFS/compare/v0.5.0...v0.5.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **alloc:** let commits settle on a fragmented volume ([#163](https://github.com/metaneutrons/BFS/issues/163)) ([4d9b42b](https://github.com/metaneutrons/BFS/commit/4d9b42b622cb99a84f25087e1ef6bc39c37af7a9))
+* **amiga:** report an empty file name as an object of the wrong type ([#164](https://github.com/metaneutrons/BFS/issues/164)) ([8255c54](https://github.com/metaneutrons/BFS/commit/8255c54ef2a81b764b38cc1ab8b6eb89ae0ae82b))
+* **aros:** keep MaxTransfer values above 4 GiB and record the port audit ([#161](https://github.com/metaneutrons/BFS/issues/161)) ([f798988](https://github.com/metaneutrons/BFS/commit/f7989880f2353d2b44e1f3367417e858b776c9e7))
+
+
+### Performance Improvements
+
+* **snapshot:** reclaim many inodes in one deletion commit ([#165](https://github.com/metaneutrons/BFS/issues/165)) ([4db62cd](https://github.com/metaneutrons/BFS/commit/4db62cd447bfa948c78c24f2064b8f94b1652957))
+
 ## [0.5.0](https://github.com/metaneutrons/BFS/compare/v0.4.1...v0.5.0) (2026-12-20)
 
 
