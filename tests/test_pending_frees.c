@@ -290,10 +290,110 @@ static void test_pending_pool_blocks_return_to_pool(void)
     unlink(TEST_IMG);
 }
 
+#define STRESS_BLK_SIZE  1024
+#define STRESS_BLK_COUNT 102400     /* 100 MB */
+
+static uint32_t g_random;
+
+static uint32_t next_random(void)
+{
+    g_random = g_random * 1103515245u + 12345u;
+    return g_random >> 8;
+}
+
+static void stress_setup(void)
+{
+    g_bio = bio_emu_create(TEST_IMG, STRESS_BLK_SIZE, STRESS_BLK_COUNT);
+    TEST_ASSERT(g_bio != NULL);
+    TEST_ASSERT_EQ(bfs_fs_format(g_bio, "Stress", 0), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_mount(&g_fs, g_bio), BFS_OK);
+    g_random = 1;
+}
+
+/* Take single blocks with gaps between them, so that each adds an extent to
+ * the free tree, and commit now and then. */
+static void fragment_free_space(uint8_t *used, uint32_t blocks)
+{
+    uint32_t held = 0;
+    for (bfs_blk_t goal = 100; held < blocks; goal += 2u + next_random() % 2u) {
+        bfs_blk_t blk = bfs_freespace_alloc_data(&g_fs.freespace, 1, goal);
+        TEST_ASSERT(blk != BFS_BLK_NULL);
+        used[blk] = 1;
+        held++;
+        if (held % 500 == 0) TEST_ASSERT_EQ(bfs_fs_sync(&g_fs), BFS_OK);
+    }
+}
+
+/* The blocks taken belong to no file, so the check counts exactly those. */
+static void stress_teardown(uint32_t held)
+{
+    TEST_ASSERT_EQ(bfs_fs_unmount(&g_fs), BFS_OK);
+    bfs_fs_t check;
+    bfs_fsck_report_t report = {0};
+    TEST_ASSERT_EQ(bfs_fs_mount_readonly(&check, g_bio), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_check(&check, false, &report), BFS_OK);
+    TEST_ASSERT_EQ(report.errors, 0);
+    TEST_ASSERT_EQ(report.leaked_blocks, held);
+    bfs_fs_unmount(&check);
+    bfs_bio_close(g_bio);
+    g_bio = NULL;
+    unlink(TEST_IMG);
+}
+
+/* With more than one free-tree leaf, a reserve refill and the block freed
+ * used to touch different leaves in each pass after the publication. One of
+ * them was retired again every time, until the commit gave up. */
+static void test_reclaim_settles_with_many_leaves(void)
+{
+    stress_setup();
+    uint8_t *used = calloc(STRESS_BLK_COUNT, 1);
+    TEST_ASSERT(used != NULL);
+    uint32_t held = 3000;
+    fragment_free_space(used, held);
+    for (uint32_t commit = 0; commit < 400; commit++) {
+        for (uint32_t i = 1u + next_random() % 40u; i > 0; i--) {
+            bfs_blk_t blk = 100u + next_random() % (STRESS_BLK_COUNT - 200u);
+            if (used[blk]) {
+                TEST_ASSERT_EQ(bfs_fs_queue_pending_free(&g_fs, blk), BFS_OK);
+                used[blk] = 0;
+                held--;
+                continue;
+            }
+            blk = bfs_freespace_alloc_data(&g_fs.freespace, 1, blk);
+            TEST_ASSERT(blk != BFS_BLK_NULL && !used[blk]);
+            used[blk] = 1;
+            held++;
+        }
+        TEST_ASSERT_EQ(bfs_fs_sync(&g_fs), BFS_OK);
+        TEST_ASSERT_EQ(g_fs.pending_count, 0);
+    }
+    TEST_ASSERT(g_fs.freespace.tree.height >= 2);
+    free(used);
+    stress_teardown(held);
+}
+
+/* A leaf that is never written again keeps its pool block. A growing free
+ * tree used to take the whole pool that way, and then commits ran out of
+ * space on a nearly empty volume. */
+static void test_growing_free_tree_keeps_the_pool(void)
+{
+    stress_setup();
+    uint8_t *used = calloc(STRESS_BLK_COUNT, 1);
+    TEST_ASSERT(used != NULL);
+    uint32_t held = 25000;
+    fragment_free_space(used, held);
+    TEST_ASSERT(bfs_be32(g_fs.freespace.sb->emergency_count) >=
+                BFS_EMERGENCY_POOL_SIZE / 2u);
+    free(used);
+    stress_teardown(held);
+}
+
 TEST_SUITE_BEGIN("Pending-Free Queue (#41)")
     TEST_RUN(test_small_cap_delete_storm_no_leak);
     TEST_RUN(test_small_cap_delete_storm_snapshots);
     TEST_RUN(test_compaction_mass_free_no_leak);
     TEST_RUN(test_overflow_is_loud_not_silent);
     TEST_RUN(test_pending_pool_blocks_return_to_pool);
+    TEST_RUN(test_reclaim_settles_with_many_leaves);
+    TEST_RUN(test_growing_free_tree_keeps_the_pool);
 TEST_SUITE_END()

@@ -46,6 +46,12 @@ static uint32_t reserve_refill_target(const bfs_freespace_t *fs)
     return target > BFS_ALLOC_RESERVE_SIZE ? BFS_ALLOC_RESERVE_SIZE : target;
 }
 
+/* Blocks that one free-tree mutation may need, splits included. */
+static uint32_t free_tree_scratch(const bfs_freespace_t *fs)
+{
+    return 4u * fs->tree.height + 8u;
+}
+
 /* ── B+tree ops for free space tree ────────────────────────── */
 
 static const bfs_btree_ops_t free_ops = {
@@ -1123,6 +1129,25 @@ bfs_err_t bfs_freespace_free(bfs_freespace_t *fs, bfs_blk_t start, uint32_t coun
     return err;
 }
 
+/* A refill takes blocks from the highest free extent, whose leaf is usually
+ * not the one that receives the freed block. Each settlement pass would then
+ * leave one of the two leaves in an ordinary block and retire it again in the
+ * next pass, without end. COW paths made only of pool blocks settle: the pool
+ * takes them back without touching the tree. */
+bfs_err_t bfs_freespace_free_settling(bfs_freespace_t *fs, bfs_blk_t start,
+                                      uint32_t count)
+{
+    if (!fs) return BFS_ERR_INVAL;
+    uint32_t stock = fs->reserve_count;
+    if (fs->sb) stock += bfs_be32(fs->sb->emergency_count);
+    if (stock < free_tree_scratch(fs)) return bfs_freespace_free(fs, start, count);
+    uint32_t saved_global_reserve = fs->global_reserve;
+    fs->global_reserve = UINT32_MAX;
+    bfs_err_t err = bfs_freespace_free(fs, start, count);
+    fs->global_reserve = saved_global_reserve;
+    return err;
+}
+
 typedef struct {
     uint32_t *keys;
     uint32_t *lengths;
@@ -2073,7 +2098,7 @@ static bfs_err_t return_reserve(bfs_freespace_t *fs, bool allow_mixed)
         uint32_t run = 1;
         /* Keep enough scratch blocks for a free-tree COW mutation. A run may
          * not include emergency-pool blocks, which must be returned singly. */
-        uint32_t scratch = 4u * fs->tree.height + 8u;
+        uint32_t scratch = free_tree_scratch(fs);
         uint32_t limit = fs->reserve_count > scratch
             ? fs->reserve_count - scratch : 1;
         if (!reserve_block_is_emergency(fs, start)) {
@@ -2114,6 +2139,30 @@ static bfs_err_t return_reserve(bfs_freespace_t *fs, bool allow_mixed)
     }
     fs->global_reserve = saved_global_reserve;
     return BFS_OK;
+}
+
+/* A pool block that a free-tree node uses comes back only when that node is
+ * rewritten. A tree that keeps growing would drain the pool node by node, so
+ * give the slots lent out ordinary reserve blocks instead; the blocks they
+ * named stay where they are and are ordinary from then on. */
+void bfs_freespace_replenish_pool(bfs_freespace_t *fs)
+{
+    if (!fs || !fs->sb || fs->reserve_count > BFS_ALLOC_RESERVE_SIZE) return;
+    uint32_t active = bfs_be32(fs->sb->emergency_count);
+    if (active > BFS_EMERGENCY_POOL_SIZE) return;
+    uint32_t slots = active;
+    /* A small volume has fewer slots; the unused ones stay zero. */
+    while (slots < BFS_EMERGENCY_POOL_SIZE &&
+           bfs_be32(fs->sb->emergency_pool[slots]) != BFS_BLK_NULL)
+        slots++;
+    if ((slots - active) * 4u <= slots && active >= free_tree_scratch(fs)) return;
+    for (uint32_t i = fs->reserve_count; i > 0 && active < slots; i--) {
+        bfs_blk_t blk = fs->reserve[i - 1];
+        if (reserve_block_is_emergency(fs, blk)) continue;
+        fs->reserve[i - 1] = fs->reserve[--fs->reserve_count];
+        fs->sb->emergency_pool[active++] = bfs_be32(blk);
+    }
+    fs->sb->emergency_count = bfs_be32(active);
 }
 
 bfs_err_t bfs_freespace_return_reserve(bfs_freespace_t *fs)
