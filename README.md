@@ -10,9 +10,9 @@
 > format v3, unreadable by v0.1 drivers. The release gate boots the packaged
 > 68020 handler, CLI and integration tests on an emulated 68040 with AROS ROMs
 > and an HDF. The 68030, 68040, 68060 and 68080 variants get build and archive
-> checks only. Native AROS x86_64 is outside this gate: it is tested in QEMU
-> before a release, by hand, and has no release binaries yet. Physical hardware
-> and AMMX are not qualified. See the [published releases](https://github.com/metaneutrons/BFS/releases).
+> checks only. Native AROS x86_64 is outside this gate: it is tested by hand
+> in QEMU and has no release binaries. Physical hardware and AMMX are not
+> qualified. See the [published releases](https://github.com/metaneutrons/BFS/releases).
 
 ## Motivation
 
