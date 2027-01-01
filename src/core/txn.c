@@ -154,6 +154,13 @@ static bool preserve_pending_tail(bfs_fs_t *fs, const bfs_blk_t *items,
     return first == count;
 }
 
+static bfs_err_t reclaim_range(bfs_fs_t *fs, bfs_blk_t start, uint32_t count,
+                               bool settling)
+{
+    return settling ? bfs_freespace_free_settling(&fs->freespace, start, count)
+                    : bfs_freespace_free(&fs->freespace, start, count);
+}
+
 /* The single transaction-commit boundary for a mounted filesystem: flush data
  * (data=ordered), seal eligible settlement without reuse until publication,
  * or return reserve and publish before refcount-aware pending reclamation.
@@ -161,13 +168,13 @@ static bool preserve_pending_tail(bfs_fs_t *fs, const bfs_blk_t *items,
  * filesystem state durable — file/snapshot/namespace mid-op, sync, unmount —
  * goes through here. */
 static bfs_err_t reclaim_shared_blocks(bfs_fs_t *fs, const bfs_blk_t *blocks,
-                                       uint32_t count)
+                                       uint32_t count, bool settling)
 {
     for (uint32_t i = 0; i < count; i++) {
         bool freed = false;
         bfs_err_t err = bfs_refcount_dec(&fs->refcount, blocks[i], &freed);
         if (err == BFS_OK && freed)
-            err = bfs_freespace_free(&fs->freespace, blocks[i], 1);
+            err = reclaim_range(fs, blocks[i], 1, settling);
         if (err != BFS_OK)
             return preserve_pending_tail(fs, blocks, i + 1, count)
                        ? err : BFS_ERR_NOSPC;
@@ -176,14 +183,14 @@ static bfs_err_t reclaim_shared_blocks(bfs_fs_t *fs, const bfs_blk_t *blocks,
 }
 
 static bfs_err_t reclaim_block_ranges(bfs_fs_t *fs, const bfs_blk_t *blocks,
-                                      uint32_t count)
+                                      uint32_t count, bool settling)
 {
     uint32_t i = 0;
     while (i < count) {
         bfs_blk_t start = blocks[i];
         uint32_t len = 1;
         while (len < count - i && blocks[i + len] == start + len) len++;
-        bfs_err_t err = bfs_freespace_free(&fs->freespace, start, len);
+        bfs_err_t err = reclaim_range(fs, start, len, settling);
         if (err != BFS_OK)
             return preserve_pending_tail(fs, blocks, i + len, count)
                        ? err : BFS_ERR_NOSPC;
@@ -207,7 +214,7 @@ static uint32_t pool_blocks_first(const bfs_fs_t *fs, bfs_blk_t *blocks,
     return pool;
 }
 
-static bfs_err_t reclaim_pending_batch(bfs_fs_t *fs, bool allow_leaf_batch)
+static bfs_err_t reclaim_pending_batch(bfs_fs_t *fs, bool first_pass)
 {
     uint32_t count = fs->pending_count;
     if (count > bfs_fs_pending_cap(fs) ||
@@ -227,7 +234,7 @@ static bfs_err_t reclaim_pending_batch(bfs_fs_t *fs, bool allow_leaf_batch)
     fs->pending_count = 0;
     bfs_err_t err;
     if (fs->has_snapshots && fs->refcount.tree.root != BFS_BLK_NULL) {
-        err = reclaim_shared_blocks(fs, blocks, count);
+        err = reclaim_shared_blocks(fs, blocks, count, !first_pass);
     } else {
         /* Emergency pool blocks return to the pool one by one. In a range or
          * a leaf batch they would enter the free tree instead, and a depleted
@@ -242,11 +249,11 @@ static bfs_err_t reclaim_pending_batch(bfs_fs_t *fs, bool allow_leaf_batch)
         }
         uint32_t rest = count - pool;
         if (err == BFS_OK && rest > 0) {
-            err = allow_leaf_batch && rest > 1
+            err = first_pass && rest > 1
                 ? bfs_freespace_free_sorted_blocks(&fs->freespace, blocks + pool, rest)
                 : BFS_ERR_UNSUPPORTED;
             if (err == BFS_ERR_UNSUPPORTED)
-                err = reclaim_block_ranges(fs, blocks + pool, rest);
+                err = reclaim_block_ranges(fs, blocks + pool, rest, !first_pass);
         }
     }
     free(blocks);
@@ -375,6 +382,7 @@ static bfs_err_t txn_commit_working(bfs_fs_t *fs)
     bfs_err_t err = txn_seal_pools(fs, &runs_undo, &sealed);
     if (err != BFS_OK) return err;
     if (!sealed) {
+        bfs_freespace_replenish_pool(&fs->freespace);
         err = bfs_freespace_return_reserve(&fs->freespace);
         if (err != BFS_OK) {
             bfs_freespace_restore_data_runs(&fs->freespace, &runs_undo);
