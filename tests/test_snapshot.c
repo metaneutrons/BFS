@@ -3,6 +3,7 @@
 #include "bfs_fs.h"
 #include "bfs_file.h"
 #include "bfs_snapshot.h"
+#include "bfs_fsck.h"
 #include "block_device_emu.h"
 #include <string.h>
 #include <unistd.h>
@@ -208,6 +209,41 @@ static const bfs_btree_ops_t test_snap_ops = {
     .val_size = sizeof(bfs_snapshot_record_t),
 };
 
+/* Leave "snap1" as an interrupted deletion does. */
+static void mark_snap1_deleting(bfs_fs_t *fs)
+{
+    bfs_snapshot_record_t rec;
+    uint32_t id;
+    TEST_ASSERT_EQ(bfs_snapshot_find_by_name(fs, "snap1", &id, &rec), BFS_OK);
+
+    /* Open the snapshot B+tree and manually rename the snapshot to ".deleting_<id>" to simulate
+     * an in-progress deletion. */
+    bfs_btree_t snap_tree;
+    bfs_blk_t snap_root = bfs_be32(fs->txn.sb_new.snapshot_tree_root);
+    TEST_ASSERT_EQ(bfs_btree_init(&snap_tree, fs->bio, bfs_freespace_allocator(&fs->freespace),
+                                   &test_snap_ops, snap_root, bfs_txn_id(&fs->txn)), BFS_OK);
+    snap_tree.free_sink = bfs_fs_free_sink(fs);
+
+    char new_name[BFS_SNAPSHOT_NAME_MAX];
+    snprintf(new_name, sizeof(new_name), ".deleting_%u", id);
+    memset(rec.name, 0, sizeof(rec.name));
+    memcpy(rec.name, new_name, strlen(new_name));
+    rec.timestamp = bfs_be32(0); /* last_reclaimed_ino = 0 */
+
+    uint32_t key = bfs_be32(id);
+    TEST_ASSERT_EQ(bfs_btree_update(&snap_tree, &key, &rec), BFS_OK);
+    fs->txn.sb_new.snapshot_tree_root = bfs_be32(snap_tree.root);
+    TEST_ASSERT_EQ(bfs_txn_commit(fs), BFS_OK);
+}
+
+/* Simulate a crash. bfs_fs_unmount() would commit. */
+static void drop_without_unmount(bfs_fs_t *fs)
+{
+    free(fs->scratch);
+    bfs_btree_owned_destroy(&fs->owned_nodes);
+    fs->mounted = false;
+}
+
 static void test_interrupted_deletion_resume(void) {
     bfs_fs_t *fs = setup();
 
@@ -238,37 +274,12 @@ static void test_interrupted_deletion_resume(void) {
     TEST_ASSERT_EQ(bfs_fs_delete_file(fs, BFS_ROOT_INO, "hello.txt", 9), BFS_OK);
     TEST_ASSERT_EQ(bfs_fs_sync(fs), BFS_OK);
 
-    /* The snapshot now uniquely holds the original "hello.txt" data block. 
-     * Let's find the snapshot record */
-    bfs_snapshot_record_t rec;
-    uint32_t id;
-    TEST_ASSERT_EQ(bfs_snapshot_find_by_name(fs, "snap1", &id, &rec), BFS_OK);
-
-    /* Open the snapshot B+tree and manually rename the snapshot to ".deleting_<id>" to simulate
-     * an in-progress deletion. */
-    bfs_btree_t snap_tree;
-    bfs_blk_t snap_root = bfs_be32(fs->txn.sb_new.snapshot_tree_root);
-    TEST_ASSERT_EQ(bfs_btree_init(&snap_tree, fs->bio, bfs_freespace_allocator(&fs->freespace),
-                                   &test_snap_ops, snap_root, bfs_txn_id(&fs->txn)), BFS_OK);
-    snap_tree.free_sink = bfs_fs_free_sink(fs);
-
-    char new_name[BFS_SNAPSHOT_NAME_MAX];
-    snprintf(new_name, sizeof(new_name), ".deleting_%u", id);
-    memset(rec.name, 0, sizeof(rec.name));
-    memcpy(rec.name, new_name, strlen(new_name));
-    rec.timestamp = bfs_be32(0); /* last_reclaimed_ino = 0 */
-
-    uint32_t key = bfs_be32(id);
-    TEST_ASSERT_EQ(bfs_btree_update(&snap_tree, &key, &rec), BFS_OK);
-    fs->txn.sb_new.snapshot_tree_root = bfs_be32(snap_tree.root);
-    TEST_ASSERT_EQ(bfs_txn_commit(fs), BFS_OK);
+    /* The snapshot now uniquely holds the original "hello.txt" data block. */
+    mark_snap1_deleting(fs);
 
     /* Simulate a crash / reboot by unmounting without using bfs_snapshot_delete */
     bfs_bio_t *bio = fs->bio;
-    /* We don't use bfs_fs_unmount because it syncs and could clean up. 
-     * We just free the memory/structures and close the bio. */
-    free(fs->scratch);
-    fs->mounted = false;
+    drop_without_unmount(fs);
 
     /* A read-only mount must leave the committed deletion record untouched. */
     bfs_superblock_t before_readonly;
@@ -323,6 +334,57 @@ static void test_next_visible_snapshot(void)
     teardown(fs);
 }
 
+/* Names of a fixed length: a letter pair from the index. */
+static void numbered_name(char name[3], int index)
+{
+    name[0] = 'f';
+    name[1] = (char)('A' + index / 26);
+    name[2] = (char)('a' + index % 26);
+}
+
+/* One commit per inode made the deletion of a snapshot with thousands of
+ * files take minutes. Small files share a commit. */
+static void test_deletion_batches_small_files(void)
+{
+    enum { FILES = 300 };
+    bfs_fs_t *fs = setup();
+    static uint8_t data[BS + 1];
+    memset(data, 0x5A, sizeof(data));
+    for (int i = 0; i < FILES; i++) {
+        char name[3];
+        numbered_name(name, i);
+        uint32_t ino;
+        bfs_file_t file;
+        TEST_ASSERT_EQ(bfs_fs_create_file(fs, BFS_ROOT_INO, name, sizeof(name), &ino), BFS_OK);
+        TEST_ASSERT_EQ(bfs_file_open(&file, fs, ino), BFS_OK);
+        TEST_ASSERT_EQ(bfs_file_write(&file, data, sizeof(data)), (int32_t)sizeof(data));
+        TEST_ASSERT_EQ(bfs_file_release_deferred(&file), BFS_OK);
+    }
+    TEST_ASSERT_EQ(bfs_snapshot_create(fs, "many"), BFS_OK);
+    for (int i = 0; i < FILES; i += 2) {
+        char name[3];
+        numbered_name(name, i);
+        TEST_ASSERT_EQ(bfs_fs_delete_file(fs, BFS_ROOT_INO, name, sizeof(name)), BFS_OK);
+    }
+    TEST_ASSERT_EQ(bfs_fs_sync(fs), BFS_OK);
+
+    uint32_t free_before = fs->freespace.total_free;
+    uint64_t first = bfs_txn_id(&fs->txn);
+    TEST_ASSERT_EQ(bfs_snapshot_delete(fs, 1), BFS_OK);
+    TEST_ASSERT(bfs_txn_id(&fs->txn) - first < FILES / 3);
+    TEST_ASSERT(!fs->has_snapshots);
+    TEST_ASSERT(fs->freespace.total_free >= free_before + FILES);
+
+    bfs_bio_t *bio = fs->bio;
+    TEST_ASSERT_EQ(bfs_fs_unmount(fs), BFS_OK);
+    bfs_fsck_report_t report = {0};
+    TEST_ASSERT_EQ(bfs_fs_mount_readonly(fs, bio), BFS_OK);
+    TEST_ASSERT_EQ(bfs_fs_check(fs, false, &report), BFS_OK);
+    TEST_ASSERT_EQ(report.errors, 0);
+    TEST_ASSERT_EQ(report.leaked_blocks, 0);
+    teardown(fs);
+}
+
 TEST_SUITE_BEGIN("Snapshots")
     TEST_RUN(test_create_snapshot);
     TEST_RUN(test_next_visible_snapshot);
@@ -332,4 +394,5 @@ TEST_SUITE_BEGIN("Snapshots")
     TEST_RUN(test_no_snapshot_overhead);
     TEST_RUN(test_delete_preflights_large_inode);
     TEST_RUN(test_interrupted_deletion_resume);
+    TEST_RUN(test_deletion_batches_small_files);
 TEST_SUITE_END()

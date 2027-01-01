@@ -1354,6 +1354,20 @@ static void test_comment_write_failures_preserve_committed_value(void)
     TEST_ASSERT(fsck_failures == 0);
 }
 
+static void create_small_files(bfs_fs_t *fs)
+{
+    static const uint8_t block[BLK_SIZE + 1] = {1};
+    for (uint32_t i = 0; i < 8; i++) {
+        char name[] = {'f', (char)('0' + i)};
+        uint32_t ino;
+        bfs_file_t file;
+        TEST_ASSERT_EQ(bfs_fs_create_file(fs, BFS_ROOT_INO, name, 2, &ino), BFS_OK);
+        TEST_ASSERT_EQ(bfs_file_open(&file, fs, ino), BFS_OK);
+        TEST_ASSERT_EQ(bfs_file_write(&file, block, sizeof(block)), (int32_t)sizeof(block));
+        TEST_ASSERT_EQ(bfs_file_release_deferred(&file), BFS_OK);
+    }
+}
+
 static void test_snapshot_delete_write_failure_recovery(void)
 {
     uint32_t failures = 0;
@@ -1371,6 +1385,7 @@ static void test_snapshot_delete_write_failure_recovery(void)
         bfs_file_t file;
         TEST_ASSERT_EQ(bfs_file_open(&file, &fs, ino), BFS_OK);
         TEST_ASSERT_EQ(bfs_file_write(&file, "original", 8), 8);
+        create_small_files(&fs); /* Several inodes share a deletion commit. */
         TEST_ASSERT_EQ(bfs_snapshot_create(&fs, "point"), BFS_OK);
         fb.writes_until_failure = fail_at;
         bfs_err_t err = bfs_snapshot_delete(&fs, 1);
@@ -1392,6 +1407,9 @@ static void test_snapshot_delete_write_failure_recovery(void)
         TEST_ASSERT_EQ(bfs_file_read(&file, data, sizeof(data)), sizeof(data));
         TEST_ASSERT_MEM_EQ(data, "original", sizeof(data));
         TEST_ASSERT(!fs.has_snapshots);
+        bfs_fsck_report_t report = {0};
+        TEST_ASSERT_EQ(bfs_fs_check(&fs, false, &report), BFS_OK);
+        TEST_ASSERT_EQ(report.errors, 0);
         TEST_ASSERT_EQ(bfs_fs_unmount(&fs), BFS_OK);
         bfs_bio_close(bio);
     }
