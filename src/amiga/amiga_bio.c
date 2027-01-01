@@ -399,8 +399,8 @@ static bfs_err_t amiga_geometry_from_env(amiga_bio_t *ab, const struct DosEnvec 
         return BFS_ERR_INVAL;
 
     uint32_t sector_size = (uint32_t)env->de_SizeBlock << 2;
-    uint32_t max_transfer = env->de_TableSize >= DE_MAXTRANSFER && env->de_MaxTransfer
-                                ? env->de_MaxTransfer : 0x1FE00;
+    uint32_t max_transfer = bfs_amiga_dma_transfer_limit(
+        env->de_TableSize >= DE_MAXTRANSFER ? env->de_MaxTransfer : 0);
     bool mask_present = env->de_TableSize >= DE_MASK;
     bfs_amiga_dma_addr_t mask = mask_present ? env->de_Mask : 0;
     if (max_transfer < sector_size ||

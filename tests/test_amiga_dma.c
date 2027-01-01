@@ -51,10 +51,19 @@ static void test_max_transfer_is_respected_in_sector_units(void)
     TEST_ASSERT_EQ(bfs_amiga_dma_next_request(0, 512, 512, 2), 0);
 }
 
+static void test_wide_max_transfer_is_clamped(void)
+{
+    TEST_ASSERT_EQ(bfs_amiga_dma_transfer_limit(0), 0x1FE00);
+    TEST_ASSERT_EQ(bfs_amiga_dma_transfer_limit(0x200000), 0x200000);
+    TEST_ASSERT_EQ(bfs_amiga_dma_transfer_limit(UINT32_MAX), UINT32_MAX);
+    TEST_ASSERT_EQ(bfs_amiga_dma_transfer_limit(UINT64_C(0x100000000)), UINT32_MAX);
+}
+
 TEST_SUITE_BEGIN("Amiga DMA policy")
     TEST_RUN(test_absent_and_explicit_zero_masks_are_distinct);
     TEST_RUN(test_mask_shape_and_dma_range);
     TEST_RUN(test_address_span_overflow_is_rejected);
     TEST_RUN(test_mask_alignment_is_derived_from_low_bits);
     TEST_RUN(test_max_transfer_is_respected_in_sector_units);
+    TEST_RUN(test_wide_max_transfer_is_clamped);
 TEST_SUITE_END()

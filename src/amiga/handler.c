@@ -2646,6 +2646,9 @@ static void PacketOpenFile(struct DosPacket *pkt, struct bfs_handler *h,
                                 (BPTR)pkt->dp_Arg3, namebuf, &len,
                                 &parent_ino, h);
     if (err != BFS_OK) { result->secondary = Pfs4ToDosError(err); return; }
+    /* An empty name is the directory itself. The AROS shell opens one for each
+     * blank script line and expects the answer any directory gives. */
+    if (len == 0) { result->secondary = ERROR_OBJECT_WRONG_TYPE; return; }
 
     bfs_open_file_t *open_file = AllocateOpenFile();
     if (!open_file) { result->secondary = ERROR_NO_FREE_STORE; return; }

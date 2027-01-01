@@ -18,7 +18,9 @@ The little-endian x86_64 build uses `BFS_AROS`, the standard AROS DOS64
 pointer-based packets and the SDK's `fib_Size64` and `fib_NumBlocks64` fields.
 The local run on 2026-12-16 used the upstream SMP nightly ISO (SHA-256
 `225cfe40edb82ed928703f6409336f5200c30754ff6f0bc4594b31000e6700b8`).
-This identifies the tested input. The build accepts a caller-supplied SDK
+This identifies the tested input. The [port audit](aros-x86_64-audit.md) of
+2026-12-31 records widths, byte order, packets, device I/O and reset behaviour
+on this target. The build accepts a caller-supplied SDK
 and ISO and does not pin a nightly in CI.
 
 MorphOS is intentionally a blocker, not a guessed target. Before M8, obtain
