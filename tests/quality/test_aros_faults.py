@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 """Exercise the write log reader and the power-cut model without QEMU."""
+import argparse
 import importlib.util
 from pathlib import Path
 import random
@@ -57,14 +58,28 @@ class ArosFaultTests(unittest.TestCase):
                 self.assertEqual(disk[:2 * SECTOR], b"a" * SECTOR + b"b" * SECTOR)
         self.assertEqual(disks[1][1][:2 * SECTOR], bytes(SECTOR) + b"b" * SECTOR)
 
+    def mountlist(self, **options):
+        args = argparse.Namespace(controller="ata", control="LONGNAMES", offset_mib=0,
+                                  mount_entry=[])
+        vars(args).update(options)
+        return FAULTS.AROS.mountlist(args, self.path)
+
     def test_mountlist_follows_the_image(self):
         self.path.write_bytes(bytes(2 * 1024 * 1024))
-        text = FAULTS.AROS.mountlist(self.path, "ata", "LONGNAMES")
+        text = self.mountlist()
         self.assertIn("Device    = ata.device\n", text)
+        self.assertIn("LowCyl    = 0\n", text)
         self.assertIn("HighCyl   = 127\n", text)
         self.path.write_bytes(bytes(1000))
         with self.assertRaises(ValueError):
-            FAULTS.AROS.mountlist(self.path, "ata", "LONGNAMES")
+            self.mountlist()
+
+    def test_mountlist_offset_and_replaced_entry(self):
+        self.path.write_bytes(bytes(2 * 1024 * 1024))
+        text = self.mountlist(offset_mib=1, mount_entry=["MaxTransfer = 0x100000000"])
+        self.assertIn("LowCyl    = 64\n", text)
+        self.assertEqual(text.count("MaxTransfer"), 1)
+        self.assertIn("MaxTransfer = 0x100000000\n", text)
 
 
 if __name__ == "__main__":

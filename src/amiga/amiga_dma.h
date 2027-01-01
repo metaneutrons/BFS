@@ -75,6 +75,13 @@ static inline bool bfs_amiga_dma_range_ok(bool mask_present,
            bfs_amiga_dma_span_in_mask(mask, start, length);
 }
 
+/* MaxTransfer of the mountlist; 64-bit AROS accepts values above 4 GiB. */
+static inline uint32_t bfs_amiga_dma_transfer_limit(uint64_t max_transfer)
+{
+    if (max_transfer == 0) return 0x1FE00;
+    return max_transfer > UINT32_MAX ? UINT32_MAX : (uint32_t)max_transfer;
+}
+
 /* A zero result means no legal request can be made. A final request may be
  * shorter than the alignment quantum because its start remains aligned. */
 static inline uint32_t bfs_amiga_dma_next_request(uint32_t remaining,
