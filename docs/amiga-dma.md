@@ -5,7 +5,8 @@ writes. Before each device request it checks the byte range, the partition
 boundary, the standard-command 32-bit boundary, `MaxTransfer`, and the buffer
 address against the configured `Mask`. Requests are split into native-sector
 units when the transfer limit is smaller than the BIO range. A `MaxTransfer`
-smaller than one native sector is rejected during BIO initialization.
+smaller than one native sector is rejected during BIO initialization. On
+64-bit AROS a value above `0xFFFFFFFF` counts as `0xFFFFFFFF`.
 
 `Mask` presence is distinct from its value. When the Mountlist does not include
 the field, BFS always uses a one-block bounce buffer allocated with
