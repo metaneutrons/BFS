@@ -133,6 +133,12 @@ bool bfs_freespace_pool_block(const bfs_freespace_t *fs, bfs_blk_t blk);
 /* Free count blocks starting at start. Merges with adjacent free extents. */
 bfs_err_t bfs_freespace_free(bfs_freespace_t *fs, bfs_blk_t start, uint32_t count);
 
+/* As bfs_freespace_free, for the passes that follow the first one after a
+ * publication: COW blocks come from the emergency pool as long as it suffices,
+ * so the passes end. */
+bfs_err_t bfs_freespace_free_settling(bfs_freespace_t *fs, bfs_blk_t start,
+                                      uint32_t count);
+
 /* Atomically reclaim sorted, distinct single blocks when the free tree has a
  * single leaf. Returns BFS_ERR_UNSUPPORTED without reclaiming any input if the
  * bounded leaf fast path cannot represent the result; callers then use the
@@ -146,6 +152,10 @@ bfs_allocator_t *bfs_freespace_allocator(bfs_freespace_t *fs);
 
 /* Refill the reserve pool from the free space tree */
 bfs_err_t bfs_freespace_refill_reserve(bfs_freespace_t *fs);
+
+/* Before a commit returns the reserve: refill an emergency pool that has lent
+ * out many blocks with ordinary blocks of the reserve. */
+void bfs_freespace_replenish_pool(bfs_freespace_t *fs);
 
 /* Return unused reserve blocks to the free tree (called at transaction commit). */
 bfs_err_t bfs_freespace_return_reserve(bfs_freespace_t *fs);
