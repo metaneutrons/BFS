@@ -209,6 +209,41 @@ static const bfs_btree_ops_t test_snap_ops = {
     .val_size = sizeof(bfs_snapshot_record_t),
 };
 
+/* Leave "snap1" as an interrupted deletion does. */
+static void mark_snap1_deleting(bfs_fs_t *fs)
+{
+    bfs_snapshot_record_t rec;
+    uint32_t id;
+    TEST_ASSERT_EQ(bfs_snapshot_find_by_name(fs, "snap1", &id, &rec), BFS_OK);
+
+    /* Open the snapshot B+tree and manually rename the snapshot to ".deleting_<id>" to simulate
+     * an in-progress deletion. */
+    bfs_btree_t snap_tree;
+    bfs_blk_t snap_root = bfs_be32(fs->txn.sb_new.snapshot_tree_root);
+    TEST_ASSERT_EQ(bfs_btree_init(&snap_tree, fs->bio, bfs_freespace_allocator(&fs->freespace),
+                                   &test_snap_ops, snap_root, bfs_txn_id(&fs->txn)), BFS_OK);
+    snap_tree.free_sink = bfs_fs_free_sink(fs);
+
+    char new_name[BFS_SNAPSHOT_NAME_MAX];
+    snprintf(new_name, sizeof(new_name), ".deleting_%u", id);
+    memset(rec.name, 0, sizeof(rec.name));
+    memcpy(rec.name, new_name, strlen(new_name));
+    rec.timestamp = bfs_be32(0); /* last_reclaimed_ino = 0 */
+
+    uint32_t key = bfs_be32(id);
+    TEST_ASSERT_EQ(bfs_btree_update(&snap_tree, &key, &rec), BFS_OK);
+    fs->txn.sb_new.snapshot_tree_root = bfs_be32(snap_tree.root);
+    TEST_ASSERT_EQ(bfs_txn_commit(fs), BFS_OK);
+}
+
+/* Simulate a crash. bfs_fs_unmount() would commit. */
+static void drop_without_unmount(bfs_fs_t *fs)
+{
+    free(fs->scratch);
+    bfs_btree_owned_destroy(&fs->owned_nodes);
+    fs->mounted = false;
+}
+
 static void test_interrupted_deletion_resume(void) {
     bfs_fs_t *fs = setup();
 
@@ -239,38 +274,12 @@ static void test_interrupted_deletion_resume(void) {
     TEST_ASSERT_EQ(bfs_fs_delete_file(fs, BFS_ROOT_INO, "hello.txt", 9), BFS_OK);
     TEST_ASSERT_EQ(bfs_fs_sync(fs), BFS_OK);
 
-    /* The snapshot now uniquely holds the original "hello.txt" data block. 
-     * Let's find the snapshot record */
-    bfs_snapshot_record_t rec;
-    uint32_t id;
-    TEST_ASSERT_EQ(bfs_snapshot_find_by_name(fs, "snap1", &id, &rec), BFS_OK);
-
-    /* Open the snapshot B+tree and manually rename the snapshot to ".deleting_<id>" to simulate
-     * an in-progress deletion. */
-    bfs_btree_t snap_tree;
-    bfs_blk_t snap_root = bfs_be32(fs->txn.sb_new.snapshot_tree_root);
-    TEST_ASSERT_EQ(bfs_btree_init(&snap_tree, fs->bio, bfs_freespace_allocator(&fs->freespace),
-                                   &test_snap_ops, snap_root, bfs_txn_id(&fs->txn)), BFS_OK);
-    snap_tree.free_sink = bfs_fs_free_sink(fs);
-
-    char new_name[BFS_SNAPSHOT_NAME_MAX];
-    snprintf(new_name, sizeof(new_name), ".deleting_%u", id);
-    memset(rec.name, 0, sizeof(rec.name));
-    memcpy(rec.name, new_name, strlen(new_name));
-    rec.timestamp = bfs_be32(0); /* last_reclaimed_ino = 0 */
-
-    uint32_t key = bfs_be32(id);
-    TEST_ASSERT_EQ(bfs_btree_update(&snap_tree, &key, &rec), BFS_OK);
-    fs->txn.sb_new.snapshot_tree_root = bfs_be32(snap_tree.root);
-    TEST_ASSERT_EQ(bfs_txn_commit(fs), BFS_OK);
+    /* The snapshot now uniquely holds the original "hello.txt" data block. */
+    mark_snap1_deleting(fs);
 
     /* Simulate a crash / reboot by unmounting without using bfs_snapshot_delete */
     bfs_bio_t *bio = fs->bio;
-    /* We don't use bfs_fs_unmount because it syncs and could clean up. 
-     * We just free the memory/structures and close the bio. */
-    free(fs->scratch);
-    bfs_btree_owned_destroy(&fs->owned_nodes);
-    fs->mounted = false;
+    drop_without_unmount(fs);
 
     /* A read-only mount must leave the committed deletion record untouched. */
     bfs_superblock_t before_readonly;
