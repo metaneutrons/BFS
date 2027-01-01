@@ -269,6 +269,7 @@ static void test_interrupted_deletion_resume(void) {
     /* We don't use bfs_fs_unmount because it syncs and could clean up. 
      * We just free the memory/structures and close the bio. */
     free(fs->scratch);
+    bfs_btree_owned_destroy(&fs->owned_nodes);
     fs->mounted = false;
 
     /* A read-only mount must leave the committed deletion record untouched. */
